@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+- Automatically seed the live session word cloud from the active stream session's logged chat messages on plugin startup or reload (with event-ID deduplication across live events).
+
+### Fixed
+- Overlay words no longer fade to near-invisible (`0.08` opacity) by default: word fading is now opt-in (`fade_overlay`, default off) with a `0.35` minimum opacity floor when enabled, and SVG text renders with a dark stroke outline for readability over stream video.
+- Overlay `<svg>` now auto-fits its `viewBox` to the bounding box of active words (`getBBox()` + padding) so compact Unified Canvas slots render large, legible text.
+- Fixed `OverlayWidgets` default coordinates (`5, 55, 40, 40`, min `15×15`) to use TownCrier's `0–100` percentage scale instead of `0–1` fractions.
+- Overlay script now requests `/plugins/com.github.mrpoundsign.wordcloud/overlay/data.json` explicitly and forwards `?token=` from `window.location.search`.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

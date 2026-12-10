@@ -152,6 +152,7 @@ type filterOptions struct {
 	IgnoreMentions    bool
 	IgnoredUsers      string
 	IgnoredWords      string
+	FadeOverlay       bool
 	FadeSeconds       int
 	MaxWords          int
 }
@@ -169,6 +170,7 @@ type wordCloudPlugin struct {
 
 	mu            sync.Mutex
 	words         map[string]*wordEntry
+	seenEventIDs  map[string]struct{}
 	totalMessages int
 	opts          filterOptions
 	tcConfig      tcFilterLists
@@ -217,10 +219,12 @@ func (p *wordCloudPlugin) Manifest() *pluginv1.Manifest {
 				Description: "Live fading SVG chat word cloud overlay",
 				IconName:    "cloud",
 				EntryAsset:  "index.html",
-				DefaultX:    0.05,
-				DefaultY:    0.55,
-				DefaultW:    0.40,
-				DefaultH:    0.40,
+				DefaultX:    5,
+				DefaultY:    55,
+				DefaultW:    40,
+				DefaultH:    40,
+				MinW:        15,
+				MinH:        15,
 			},
 		},
 		GlobalSettingsSchema: []*pluginv1.SettingField{
@@ -231,6 +235,7 @@ func (p *wordCloudPlugin) Manifest() *pluginv1.Manifest {
 			{Key: "ignore_mentions", Label: "Ignore @mentions", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
 			{Key: "ignored_users", Label: "Ignored Users (comma-separated)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_StringVal{StringVal: ""}}},
 			{Key: "ignored_words", Label: "Ignored Words (comma-separated)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_StringVal{StringVal: "test"}}},
+			{Key: "fade_overlay", Label: "Fade Older Words on Overlay", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: false}}},
 			{Key: "fade_seconds", Label: "Overlay Fade Window (seconds)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 180}}, MinValue: 15, MaxValue: 3600, Step: 15},
 			{Key: "max_words", Label: "Max Words", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 100}}, MinValue: 10, MaxValue: 250, Step: 10},
 		},
@@ -241,6 +246,7 @@ func (p *wordCloudPlugin) Init(h *pluginsdk.Host) error {
 	p.mu.Lock()
 	p.host = h
 	p.words = make(map[string]*wordEntry)
+	p.seenEventIDs = make(map[string]struct{})
 	p.opts = filterOptions{
 		IgnoreBots:        true,
 		IgnoreBroadcaster: true,
@@ -248,6 +254,7 @@ func (p *wordCloudPlugin) Init(h *pluginsdk.Host) error {
 		IgnoreBotCommands: true,
 		IgnoreMentions:    true,
 		IgnoredWords:      "test",
+		FadeOverlay:       false,
 		FadeSeconds:       180,
 		MaxWords:          100,
 	}
@@ -265,8 +272,119 @@ func (p *wordCloudPlugin) Init(h *pluginsdk.Host) error {
 			p.applySettings(settings)
 		}
 		p.refreshTCConfig()
+		p.seedCurrentSession()
 	}
 	return nil
+}
+
+func (p *wordCloudPlugin) seedCurrentSession() {
+	p.mu.Lock()
+	host := p.host
+	p.mu.Unlock()
+	if host == nil {
+		return
+	}
+	sessResp, err := host.ListSessions(5)
+	if err != nil || sessResp == nil {
+		return
+	}
+	var activeID int64
+	for _, s := range sessResp.GetSessions() {
+		if s != nil && s.GetId() > 0 && s.GetEndedAtUnixMs() == 0 {
+			activeID = s.GetId()
+			break
+		}
+	}
+	if activeID == 0 {
+		return
+	}
+
+	p.mu.Lock()
+	opts := p.opts
+	tcCfg := p.tcConfig
+	p.mu.Unlock()
+
+	const pageSize uint32 = 2000
+	var offset uint32
+	for {
+		resp, qErr := host.QueryEventLogs(&pluginv1.QueryEventLogsRequest{
+			SessionId:  activeID,
+			KindFilter: "message",
+			HideBots:   opts.IgnoreBots,
+			Limit:      pageSize,
+			Offset:     offset,
+		})
+		if qErr != nil || resp == nil {
+			break
+		}
+		entries := resp.GetEntries()
+		if len(entries) > 0 {
+			p.mu.Lock()
+			p.seedEntriesLocked(entries, opts, tcCfg, time.Now())
+			p.mu.Unlock()
+		}
+		if !resp.GetHasMore() || len(entries) == 0 {
+			break
+		}
+		next := resp.GetNextOffset()
+		if next <= offset {
+			break
+		}
+		offset = next
+	}
+
+	p.mu.Lock()
+	if len(p.words) > 0 {
+		p.refreshLivePreviewLocked(time.Now())
+	}
+	p.mu.Unlock()
+}
+
+func (p *wordCloudPlugin) seedEntriesLocked(entries []*pluginv1.EventLogEntry, opts filterOptions, tcCfg tcFilterLists, fallbackNow time.Time) {
+	if p.words == nil {
+		p.words = make(map[string]*wordEntry)
+	}
+	if p.seenEventIDs == nil {
+		p.seenEventIDs = make(map[string]struct{})
+	}
+	for _, e := range entries {
+		if e == nil || !strings.EqualFold(e.GetKind(), "message") {
+			continue
+		}
+		evID := strings.TrimSpace(e.GetId())
+		if evID != "" {
+			if _, seen := p.seenEventIDs[evID]; seen {
+				continue
+			}
+		}
+		user := normalizedUser(e.GetUserName(), e.GetDisplayName())
+		if shouldSkipMessage(user, e.GetChannel(), e.GetRawText(), e.GetOutcome(), false, opts, tcCfg) {
+			continue
+		}
+		words := extractFilteredWords(e.GetRawText(), e.GetEmoteSpans(), opts)
+		if len(words) == 0 {
+			continue
+		}
+		entryTime := fallbackNow
+		if ms := e.GetCreatedAtUnixMs(); ms > 0 {
+			entryTime = time.UnixMilli(ms)
+		}
+		for _, wl := range words {
+			entry, ok := p.words[wl]
+			if !ok {
+				entry = &wordEntry{}
+				p.words[wl] = entry
+			}
+			entry.Count++
+			if entryTime.After(entry.LastSeen) {
+				entry.LastSeen = entryTime
+			}
+		}
+		p.totalMessages++
+		if evID != "" {
+			p.seenEventIDs[evID] = struct{}{}
+		}
+	}
 }
 
 func (p *wordCloudPlugin) OnGlobalSettings(settings *pluginv1.SettingsMap) error {
@@ -287,6 +405,7 @@ func (p *wordCloudPlugin) applySettings(settings *pluginv1.SettingsMap) {
 	p.opts.IgnoreMentions = pluginsdk.GetSettingBool(settings, "ignore_mentions", p.opts.IgnoreMentions)
 	p.opts.IgnoredUsers = pluginsdk.GetSettingString(settings, "ignored_users", p.opts.IgnoredUsers)
 	p.opts.IgnoredWords = pluginsdk.GetSettingString(settings, "ignored_words", p.opts.IgnoredWords)
+	p.opts.FadeOverlay = pluginsdk.GetSettingBool(settings, "fade_overlay", p.opts.FadeOverlay)
 	p.opts.FadeSeconds = max(15, int(pluginsdk.GetSettingNumber(settings, "fade_seconds", float64(p.opts.FadeSeconds))))
 	p.opts.MaxWords = min(250, max(10, int(pluginsdk.GetSettingNumber(settings, "max_words", float64(p.opts.MaxWords)))))
 }
@@ -352,8 +471,15 @@ func (p *wordCloudPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 	}
 
 	user := normalizedUser(ev.GetUserName(), ev.GetDisplayName())
+	evID := strings.TrimSpace(ev.GetId())
 
 	p.mu.Lock()
+	if evID != "" {
+		if _, seen := p.seenEventIDs[evID]; seen {
+			p.mu.Unlock()
+			return nil
+		}
+	}
 	opts := p.opts
 	tcCfg := p.tcConfig
 	if shouldSkipMessage(user, ev.GetChannel(), ev.GetText(), "", ev.GetIsBotSignal(), opts, tcCfg) {
@@ -378,6 +504,12 @@ func (p *wordCloudPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 		entry.LastSeen = now
 	}
 	p.totalMessages++
+	if evID != "" {
+		if p.seenEventIDs == nil {
+			p.seenEventIDs = make(map[string]struct{})
+		}
+		p.seenEventIDs[evID] = struct{}{}
+	}
 
 	shouldPushPreview := now.Sub(p.lastLiveRender) >= time.Second
 	var host *pluginsdk.Host
@@ -461,6 +593,7 @@ func (p *wordCloudPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatc
 	case "reset_btn":
 		p.mu.Lock()
 		p.words = make(map[string]*wordEntry)
+		p.seenEventIDs = make(map[string]struct{})
 		p.totalMessages = 0
 		p.lastLivePNG = nil
 		ops = append(ops,
@@ -496,6 +629,10 @@ func (p *wordCloudPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatc
 	case "opt_words":
 		p.mu.Lock()
 		p.opts.IgnoredWords = ev.GetStringValue()
+		p.mu.Unlock()
+	case "opt_fade_overlay":
+		p.mu.Lock()
+		p.opts.FadeOverlay = ev.GetBoolValue()
 		p.mu.Unlock()
 	case "opt_fade":
 		if n, err := strconv.Atoi(strings.TrimSpace(ev.GetStringValue())); err == nil {
@@ -598,6 +735,7 @@ func (p *wordCloudPlugin) saveOptions() {
 	pluginsdk.SetSettingBool(m, "ignore_mentions", opts.IgnoreMentions)
 	pluginsdk.SetSettingString(m, "ignored_users", opts.IgnoredUsers)
 	pluginsdk.SetSettingString(m, "ignored_words", opts.IgnoredWords)
+	pluginsdk.SetSettingBool(m, "fade_overlay", opts.FadeOverlay)
 	pluginsdk.SetSettingNumber(m, "fade_seconds", float64(opts.FadeSeconds))
 	pluginsdk.SetSettingNumber(m, "max_words", float64(opts.MaxWords))
 	_ = host.SaveGlobalSettings(m)
@@ -663,14 +801,17 @@ func (p *wordCloudPlugin) buildUI() *pluginv1.UINode {
 					),
 				),
 				ui.Card("opt_display_card", "Display & Overlay", "Controls fade window on the live SVG overlay and word count limit.",
-					ui.Grid("opt_num_grid", 2,
-						ui.VBox("opt_fade_box",
-							ui.Text("opt_fade_lbl", "Overlay Fade Window (seconds)"),
-							ui.TextInput("opt_fade", ui.WithValue(strconv.Itoa(p.opts.FadeSeconds))),
-						),
-						ui.VBox("opt_max_box",
-							ui.Text("opt_max_lbl", "Max Words (10–250)"),
-							ui.TextInput("opt_max_words", ui.WithValue(strconv.Itoa(p.opts.MaxWords))),
+					ui.VBox("opt_display_box",
+						ui.Checkbox("opt_fade_overlay", "Fade older words over time on overlay", p.opts.FadeOverlay),
+						ui.Grid("opt_num_grid", 2,
+							ui.VBox("opt_fade_box",
+								ui.Text("opt_fade_lbl", "Overlay Fade Window (seconds)"),
+								ui.TextInput("opt_fade", ui.WithValue(strconv.Itoa(p.opts.FadeSeconds))),
+							),
+							ui.VBox("opt_max_box",
+								ui.Text("opt_max_lbl", "Max Words (10–250)"),
+								ui.TextInput("opt_max_words", ui.WithValue(strconv.Itoa(p.opts.MaxWords))),
+							),
 						),
 					),
 				),
@@ -840,7 +981,11 @@ func (p *wordCloudPlugin) saveSearchCloudOps(asPNG bool) []*pluginv1.UIPatchOp {
 }
 
 func (p *wordCloudPlugin) statsText() string {
-	return fmt.Sprintf("Messages: %d · Unique Words: %d · Fade Window: %ds · Max Words: %d", p.totalMessages, len(p.words), p.opts.FadeSeconds, p.opts.MaxWords)
+	fadeStatus := "Fade: Off"
+	if p.opts.FadeOverlay {
+		fadeStatus = fmt.Sprintf("Fade Window: %ds", p.opts.FadeSeconds)
+	}
+	return fmt.Sprintf("Messages: %d · Unique Words: %d · %s · Max Words: %d", p.totalMessages, len(p.words), fadeStatus, p.opts.MaxWords)
 }
 
 func (p *wordCloudPlugin) tcConfigSummary() string {
@@ -938,7 +1083,7 @@ func (p *wordCloudPlugin) GetOverlayAsset(assetPath string) (string, []byte, boo
 	switch assetPath {
 	case "data.json":
 		p.mu.Lock()
-		payload := p.buildOverlayPayloadLocked(time.Now(), true)
+		payload := p.buildOverlayPayloadLocked(time.Now(), p.opts.FadeOverlay && p.opts.FadeSeconds > 0)
 		p.mu.Unlock()
 		b, err := json.Marshal(payload)
 		return "application/json; charset=utf-8", b, true, err
@@ -1149,7 +1294,7 @@ func computeWordCloudLayout(counts map[string]int, lastSeen map[string]time.Time
 		if applyFade && lastSeen != nil {
 			age := now.Sub(lastSeen[it.word]).Seconds()
 			if age > 0 {
-				opacity = math.Max(0.08, 1.0-(age/fadeWin))
+				opacity = math.Max(0.35, 1.0-(age/fadeWin))
 			}
 		}
 
@@ -1289,22 +1434,32 @@ const overlayHTML = `<!doctype html>
 <style>
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
   svg { width: 100%; height: 100%; display: block; }
-  text { font-family: "Segoe UI", Inter, system-ui, sans-serif; filter: drop-shadow(0 2px 6px rgba(15, 23, 42, 0.85)); transition: opacity 1.2s ease, font-size 0.5s ease; }
+  text {
+    font-family: "Segoe UI", Inter, system-ui, sans-serif;
+    paint-order: stroke fill;
+    stroke: rgba(15, 23, 42, 0.90);
+    stroke-width: 4px;
+    stroke-linejoin: round;
+    filter: drop-shadow(0 2px 6px rgba(15, 23, 42, 0.90));
+    transition: opacity 1.2s ease, font-size 0.5s ease;
+  }
 </style>
 </head>
 <body>
-<svg id="cloud" viewBox="0 0 960 560" preserveAspectRatio="xMidYMid meet"></svg>
+<svg id="cloud" viewBox="0 0 960 560" preserveAspectRatio="xMidYMid meet"><g id="words"></g></svg>
 <script>
 const SVG_NS = "http://www.w3.org/2000/svg";
+const token = new URLSearchParams(window.location.search).get("token") || "";
+const dataURL = "/plugins/com.github.mrpoundsign.wordcloud/overlay/data.json" + (token ? ("?token=" + encodeURIComponent(token)) : "");
 async function refresh() {
   try {
-    const res = await fetch("data.json", { cache: "no-store" });
+    const res = await fetch(dataURL, { cache: "no-store" });
     if (!res.ok) return;
     const data = await res.json();
     const svg = document.getElementById("cloud");
-    svg.setAttribute("viewBox", "0 0 " + (data.width || 960) + " " + (data.height || 560));
+    const group = document.getElementById("words");
     const existing = new Map();
-    for (const el of Array.from(svg.querySelectorAll("text[data-word]"))) {
+    for (const el of Array.from(group.querySelectorAll("text[data-word]"))) {
       existing.set(el.getAttribute("data-word"), el);
     }
     const seen = new Set();
@@ -1316,7 +1471,7 @@ async function refresh() {
         el.setAttribute("data-word", item.word);
         el.setAttribute("text-anchor", "middle");
         el.textContent = item.word;
-        svg.appendChild(el);
+        group.appendChild(el);
       }
       el.setAttribute("x", item.x.toFixed(1));
       el.setAttribute("y", item.y.toFixed(1));
@@ -1328,6 +1483,19 @@ async function refresh() {
     for (const [word, el] of existing.entries()) {
       if (!seen.has(word)) el.remove();
     }
+    if (seen.size > 0) {
+      const bb = group.getBBox();
+      if (bb && bb.width > 0 && bb.height > 0) {
+        const pad = 24;
+        const w = Math.max(360, bb.width + pad * 2);
+        const h = Math.max(210, bb.height + pad * 2);
+        const cx = bb.x + bb.width / 2;
+        const cy = bb.y + bb.height / 2;
+        svg.setAttribute("viewBox", (cx - w / 2).toFixed(1) + " " + (cy - h / 2).toFixed(1) + " " + w.toFixed(1) + " " + h.toFixed(1));
+        return;
+      }
+    }
+    svg.setAttribute("viewBox", "0 0 " + (data.width || 960) + " " + (data.height || 560));
   } catch (e) {}
 }
 refresh();
