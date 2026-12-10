@@ -3,7 +3,7 @@ module github.com/mrpoundsign/TownCrier-WordCloud
 go 1.27.1
 
 require (
-	github.com/mrpoundsign/TownCrier v0.5.0-beta1.0.20261209154506-96a9b62d59f1
+	github.com/mrpoundsign/TownCrier v0.5.0-beta1.0.20261210054819-126446c540b7
 	github.com/stretchr/testify v1.11.1
 	golang.org/x/image v0.24.0
 )

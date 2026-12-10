@@ -2,7 +2,10 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
+- Live and historical **Voice (STT)** word cloud support (`stt_transcript` via TownCrier Plugin API `v1.5.0`, `QueryEventLogs.show_stt`, an **Include Voice (STT)** filter option enabled by default, and an `stt` source filter in Log Search).
 - Automatically seed the live session word cloud from the active stream session's logged chat messages on plugin startup or reload (with event-ID deduplication across live events).
 
 ### Fixed

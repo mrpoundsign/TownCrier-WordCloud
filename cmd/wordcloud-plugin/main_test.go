@@ -233,3 +233,82 @@ func TestSeedEntriesAndDedupOnEvent(t *testing.T) {
 	require.Equal(t, 3, p.words["awesome"].Count)
 	require.Equal(t, 1, p.words["launch"].Count)
 }
+
+func TestVoiceTranscriptAndSTTLogSearch(t *testing.T) {
+	p := &wordCloudPlugin{}
+	require.NoError(t, p.Init(nil))
+	require.True(t, p.opts.IgnoreBroadcaster)
+	require.True(t, p.opts.IncludeSTT)
+
+	// Seed an STT entry alongside a chat entry; both should be included and deduped.
+	entries := []*pluginv1.EventLogEntry{
+		{
+			Id:        "msg-10",
+			Kind:      "message",
+			Channel:   "mrpoundsign",
+			UserName:  "viewer1",
+			RawText:   "chat hello",
+			CreatedAtUnixMs: time.Now().UnixMilli(),
+		},
+		{
+			Id:        "stt-10",
+			Kind:      "stt",
+			Platform:  "stt",
+			RawText:   "spoken microphone stream",
+			CreatedAtUnixMs: time.Now().UnixMilli(),
+		},
+	}
+	p.mu.Lock()
+	p.seedEntriesLocked(entries, p.opts, tcFilterLists{}, time.Now())
+	p.mu.Unlock()
+	require.Equal(t, 2, p.totalMessages)
+	require.Equal(t, 1, p.words["spoken"].Count)
+	require.Equal(t, 1, p.words["microphone"].Count)
+
+	// Duplicate stt_transcript matching seeded ID must not double-count.
+	require.NoError(t, p.OnVoiceTranscript(&pluginv1.VoiceTranscriptEvent{
+		Id:   "stt-10",
+		Text: "spoken microphone stream",
+	}))
+	require.Equal(t, 2, p.totalMessages)
+	require.Equal(t, 1, p.words["spoken"].Count)
+
+	// Standalone wake-word arming event must be ignored.
+	require.NoError(t, p.OnVoiceTranscript(&pluginv1.VoiceTranscriptEvent{
+		Id:        "stt-11",
+		Text:      "octo",
+		WakeState: "armed",
+	}))
+	require.Nil(t, p.words["octo"])
+
+	// Unmuted live STT transcript is added even when IgnoreBroadcaster is true.
+	require.NoError(t, p.OnVoiceTranscript(&pluginv1.VoiceTranscriptEvent{
+		Id:   "stt-12",
+		Text: "printing awesome prototype",
+	}))
+	require.Equal(t, 3, p.totalMessages)
+	require.Equal(t, 1, p.words["printing"].Count)
+	require.Equal(t, 1, p.words["prototype"].Count)
+
+	// When IncludeSTT is disabled, live OnVoiceTranscript is ignored.
+	p.mu.Lock()
+	p.opts.IncludeSTT = false
+	p.mu.Unlock()
+	require.NoError(t, p.OnVoiceTranscript(&pluginv1.VoiceTranscriptEvent{
+		Id:   "stt-13",
+		Text: "ignored while disabled",
+	}))
+	require.Nil(t, p.words["disabled"])
+
+	// Log Search accumulation: IncludeSTT=false excludes STT unless forceIncludeSTT=true.
+	counts := make(map[string]int)
+	matched := accumulateEntryWords(entries, counts, p.opts, tcFilterLists{}, false)
+	require.Equal(t, 1, matched)
+	require.Equal(t, 1, counts["chat"])
+	require.Zero(t, counts["spoken"])
+
+	countsForced := make(map[string]int)
+	matchedForced := accumulateEntryWords(entries, countsForced, p.opts, tcFilterLists{}, true)
+	require.Equal(t, 2, matchedForced)
+	require.Equal(t, 1, countsForced["spoken"])
+}

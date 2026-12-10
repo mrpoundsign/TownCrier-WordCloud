@@ -32,7 +32,7 @@ const (
 	cloudHeight = 560.0
 )
 
-var pluginVersion = "0.1.0"
+var pluginVersion = "0.2.0"
 
 var (
 	urlRe     = regexp.MustCompile(`https?://\S+`)
@@ -150,6 +150,7 @@ type filterOptions struct {
 	IgnoreEmotes      bool
 	IgnoreBotCommands bool
 	IgnoreMentions    bool
+	IncludeSTT        bool
 	IgnoredUsers      string
 	IgnoredWords      string
 	FadeOverlay       bool
@@ -200,9 +201,9 @@ func (p *wordCloudPlugin) Manifest() *pluginv1.Manifest {
 		Author:               "mrpoundsign",
 		Description:          "Live session chat word cloud with fading SVG OBS overlay, live preview, and historical log search.",
 		MinTowncrierVersion:  "0.5.0-beta2",
-		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 4, Patch: 0, MinHostMinor: 4},
+		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 5, Patch: 0, MinHostMinor: 4},
 		RequiredCapabilities: []string{"core.v1", "events.v1", "eventlog.v1", "exports.v1", "ui.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1", "kv.v1"},
-		SubscribedEvents:     []string{"message", "stream_offline"},
+		SubscribedEvents:     []string{"message", "stt_transcript", "stream_offline"},
 		Permissions: &pluginv1.Permissions{
 			UiViews:          true,
 			OverlayBroadcast: true,
@@ -233,6 +234,7 @@ func (p *wordCloudPlugin) Manifest() *pluginv1.Manifest {
 			{Key: "ignore_emotes", Label: "Ignore Emotes", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
 			{Key: "ignore_bot_commands", Label: "Ignore Bot Commands (TownCrier Config)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
 			{Key: "ignore_mentions", Label: "Ignore @mentions", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
+			{Key: "include_stt", Label: "Include Voice (STT)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
 			{Key: "ignored_users", Label: "Ignored Users (comma-separated)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_StringVal{StringVal: ""}}},
 			{Key: "ignored_words", Label: "Ignored Words (comma-separated)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_StringVal{StringVal: "test"}}},
 			{Key: "fade_overlay", Label: "Fade Older Words on Overlay", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: false}}},
@@ -253,6 +255,7 @@ func (p *wordCloudPlugin) Init(h *pluginsdk.Host) error {
 		IgnoreEmotes:      true,
 		IgnoreBotCommands: true,
 		IgnoreMentions:    true,
+		IncludeSTT:        true,
 		IgnoredWords:      "test",
 		FadeOverlay:       false,
 		FadeSeconds:       180,
@@ -311,6 +314,7 @@ func (p *wordCloudPlugin) seedCurrentSession() {
 			SessionId:  activeID,
 			KindFilter: "message",
 			HideBots:   opts.IgnoreBots,
+			ShowStt:    opts.IncludeSTT,
 			Limit:      pageSize,
 			Offset:     offset,
 		})
@@ -348,7 +352,12 @@ func (p *wordCloudPlugin) seedEntriesLocked(entries []*pluginv1.EventLogEntry, o
 		p.seenEventIDs = make(map[string]struct{})
 	}
 	for _, e := range entries {
-		if e == nil || !strings.EqualFold(e.GetKind(), "message") {
+		if e == nil {
+			continue
+		}
+		isMsg := strings.EqualFold(e.GetKind(), "message")
+		isSTT := strings.EqualFold(e.GetKind(), "stt")
+		if !isMsg && (!isSTT || !opts.IncludeSTT) {
 			continue
 		}
 		evID := strings.TrimSpace(e.GetId())
@@ -357,11 +366,16 @@ func (p *wordCloudPlugin) seedEntriesLocked(entries []*pluginv1.EventLogEntry, o
 				continue
 			}
 		}
-		user := normalizedUser(e.GetUserName(), e.GetDisplayName())
-		if shouldSkipMessage(user, e.GetChannel(), e.GetRawText(), e.GetOutcome(), false, opts, tcCfg) {
-			continue
+		var words []string
+		if isSTT {
+			words = extractFilteredWords(e.GetRawText(), nil, opts)
+		} else {
+			user := normalizedUser(e.GetUserName(), e.GetDisplayName())
+			if shouldSkipMessage(user, e.GetChannel(), e.GetRawText(), e.GetOutcome(), false, opts, tcCfg) {
+				continue
+			}
+			words = extractFilteredWords(e.GetRawText(), e.GetEmoteSpans(), opts)
 		}
-		words := extractFilteredWords(e.GetRawText(), e.GetEmoteSpans(), opts)
 		if len(words) == 0 {
 			continue
 		}
@@ -403,6 +417,7 @@ func (p *wordCloudPlugin) applySettings(settings *pluginv1.SettingsMap) {
 	p.opts.IgnoreEmotes = pluginsdk.GetSettingBool(settings, "ignore_emotes", p.opts.IgnoreEmotes)
 	p.opts.IgnoreBotCommands = pluginsdk.GetSettingBool(settings, "ignore_bot_commands", p.opts.IgnoreBotCommands)
 	p.opts.IgnoreMentions = pluginsdk.GetSettingBool(settings, "ignore_mentions", p.opts.IgnoreMentions)
+	p.opts.IncludeSTT = pluginsdk.GetSettingBool(settings, "include_stt", p.opts.IncludeSTT)
 	p.opts.IgnoredUsers = pluginsdk.GetSettingString(settings, "ignored_users", p.opts.IgnoredUsers)
 	p.opts.IgnoredWords = pluginsdk.GetSettingString(settings, "ignored_words", p.opts.IgnoredWords)
 	p.opts.FadeOverlay = pluginsdk.GetSettingBool(settings, "fade_overlay", p.opts.FadeOverlay)
@@ -493,7 +508,55 @@ func (p *wordCloudPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 		return nil
 	}
 
-	now := time.Now()
+	host, batch := p.recordLiveWordsLocked(words, evID, time.Now())
+	p.mu.Unlock()
+
+	if host != nil && batch != nil {
+		_ = host.SendUIPatch(batch)
+	}
+	return nil
+}
+
+func (p *wordCloudPlugin) OnVoiceTranscript(ev *pluginv1.VoiceTranscriptEvent) error {
+	if ev == nil {
+		return nil
+	}
+	if ev.GetWakeState() == "armed" && len(ev.GetFiredCommands()) == 0 {
+		return nil
+	}
+	evID := strings.TrimSpace(ev.GetId())
+
+	p.mu.Lock()
+	if !p.opts.IncludeSTT {
+		p.mu.Unlock()
+		return nil
+	}
+	if evID != "" {
+		if _, seen := p.seenEventIDs[evID]; seen {
+			p.mu.Unlock()
+			return nil
+		}
+	}
+	opts := p.opts
+	words := extractFilteredWords(ev.GetText(), nil, opts)
+	if len(words) == 0 {
+		p.mu.Unlock()
+		return nil
+	}
+
+	host, batch := p.recordLiveWordsLocked(words, evID, time.Now())
+	p.mu.Unlock()
+
+	if host != nil && batch != nil {
+		_ = host.SendUIPatch(batch)
+	}
+	return nil
+}
+
+func (p *wordCloudPlugin) recordLiveWordsLocked(words []string, evID string, now time.Time) (*pluginsdk.Host, *pluginv1.UIPatchBatch) {
+	if p.words == nil {
+		p.words = make(map[string]*wordEntry)
+	}
 	for _, wl := range words {
 		entry, ok := p.words[wl]
 		if !ok {
@@ -511,27 +574,18 @@ func (p *wordCloudPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 		p.seenEventIDs[evID] = struct{}{}
 	}
 
-	shouldPushPreview := now.Sub(p.lastLiveRender) >= time.Second
-	var host *pluginsdk.Host
-	var batch *pluginv1.UIPatchBatch
-	if shouldPushPreview {
-		p.lastLiveRender = now
-		p.refreshLivePreviewLocked(now)
-		base := p.rev
-		p.rev++
-		next := p.rev
-		host = p.host
-		batch = ui.PatchBatch("main", base, next,
-			ui.SetText("stats_lbl", p.statsText()),
-			ui.ReplaceNode("live_preview", p.buildLivePreviewNode()),
-		)
+	if now.Sub(p.lastLiveRender) < time.Second {
+		return nil, nil
 	}
-	p.mu.Unlock()
-
-	if host != nil && batch != nil {
-		_ = host.SendUIPatch(batch)
-	}
-	return nil
+	p.lastLiveRender = now
+	p.refreshLivePreviewLocked(now)
+	base := p.rev
+	p.rev++
+	next := p.rev
+	return p.host, ui.PatchBatch("main", base, next,
+		ui.SetText("stats_lbl", p.statsText()),
+		ui.ReplaceNode("live_preview", p.buildLivePreviewNode()),
+	)
 }
 
 func (p *wordCloudPlugin) RenderView(viewID string) (*pluginv1.UISnapshot, error) {
@@ -621,6 +675,10 @@ func (p *wordCloudPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatc
 	case "opt_mentions":
 		p.mu.Lock()
 		p.opts.IgnoreMentions = ev.GetBoolValue()
+		p.mu.Unlock()
+	case "opt_stt":
+		p.mu.Lock()
+		p.opts.IncludeSTT = ev.GetBoolValue()
 		p.mu.Unlock()
 	case "opt_users":
 		p.mu.Lock()
@@ -733,6 +791,7 @@ func (p *wordCloudPlugin) saveOptions() {
 	pluginsdk.SetSettingBool(m, "ignore_emotes", opts.IgnoreEmotes)
 	pluginsdk.SetSettingBool(m, "ignore_bot_commands", opts.IgnoreBotCommands)
 	pluginsdk.SetSettingBool(m, "ignore_mentions", opts.IgnoreMentions)
+	pluginsdk.SetSettingBool(m, "include_stt", opts.IncludeSTT)
 	pluginsdk.SetSettingString(m, "ignored_users", opts.IgnoredUsers)
 	pluginsdk.SetSettingString(m, "ignored_words", opts.IgnoredWords)
 	pluginsdk.SetSettingBool(m, "fade_overlay", opts.FadeOverlay)
@@ -763,7 +822,7 @@ func (p *wordCloudPlugin) buildUI() *pluginv1.UINode {
 					ui.Select("search_session_sel", p.sessionOptions, p.selectedSession),
 					ui.Button("refresh_sessions_btn", "Refresh"),
 				),
-				ui.Select("search_platform_sel", []string{"All", "twitch", "youtube", "kick", "tiktok"}, p.searchPlatform),
+				ui.Select("search_platform_sel", []string{"All", "twitch", "youtube", "kick", "tiktok", "stt"}, p.searchPlatform),
 				ui.TextInput("search_user_input", ui.WithPlaceholder("Filter by username..."), ui.WithValue(p.searchUser)),
 				ui.TextInput("search_text_input", ui.WithPlaceholder("Filter by message text..."), ui.WithValue(p.searchText)),
 			),
@@ -788,6 +847,7 @@ func (p *wordCloudPlugin) buildUI() *pluginv1.UINode {
 							ui.Checkbox("opt_emotes", "Ignore Emotes", p.opts.IgnoreEmotes),
 							ui.Checkbox("opt_commands", "Ignore Bot Commands (TownCrier Config)", p.opts.IgnoreBotCommands),
 							ui.Checkbox("opt_mentions", "Ignore @mentions", p.opts.IgnoreMentions),
+							ui.Checkbox("opt_stt", "Include Voice (STT)", p.opts.IncludeSTT),
 						),
 						ui.Text("tc_cfg_lbl", p.tcConfigSummary(), ui.WithWrap(), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)),
 						ui.HBox("opt_tc_row",
@@ -907,14 +967,25 @@ func (p *wordCloudPlugin) generateSearchCloudOps() []*pluginv1.UIPatchOp {
 	var totalMatched int32
 	var offset uint32
 
+	kindFilter := "message"
+	showSTT := opts.IncludeSTT
+	forceIncludeSTT := false
+	if strings.EqualFold(plat, "stt") {
+		plat = ""
+		kindFilter = "stt"
+		showSTT = true
+		forceIncludeSTT = true
+	}
+
 	for {
 		resp, err := host.QueryEventLogs(&pluginv1.QueryEventLogsRequest{
 			SessionId:  sessID,
 			Platform:   plat,
-			KindFilter: "message",
+			KindFilter: kindFilter,
 			UserQuery:  userQuery,
 			TextQuery:  textQuery,
 			HideBots:   opts.IgnoreBots,
+			ShowStt:    showSTT,
 			Limit:      pageSize,
 			Offset:     offset,
 		})
@@ -923,7 +994,7 @@ func (p *wordCloudPlugin) generateSearchCloudOps() []*pluginv1.UIPatchOp {
 		}
 		totalMatched = resp.GetTotalCount()
 		entries := resp.GetEntries()
-		msgCount += accumulateEntryWords(entries, counts, opts, tcCfg)
+		msgCount += accumulateEntryWords(entries, counts, opts, tcCfg, forceIncludeSTT)
 
 		if !resp.GetHasMore() || len(entries) == 0 {
 			break
@@ -1217,17 +1288,27 @@ func extractFilteredWords(raw string, spans []*pluginv1.EmoteSpan, opts filterOp
 	return out
 }
 
-func accumulateEntryWords(entries []*pluginv1.EventLogEntry, counts map[string]int, opts filterOptions, tcCfg tcFilterLists) int {
+func accumulateEntryWords(entries []*pluginv1.EventLogEntry, counts map[string]int, opts filterOptions, tcCfg tcFilterLists, forceIncludeSTT bool) int {
 	msgCount := 0
 	for _, e := range entries {
-		if !strings.EqualFold(e.GetKind(), "message") {
+		if e == nil {
 			continue
 		}
-		user := normalizedUser(e.GetUserName(), e.GetDisplayName())
-		if shouldSkipMessage(user, e.GetChannel(), e.GetRawText(), e.GetOutcome(), false, opts, tcCfg) {
+		isMsg := strings.EqualFold(e.GetKind(), "message")
+		isSTT := strings.EqualFold(e.GetKind(), "stt")
+		if !isMsg && (!isSTT || (!opts.IncludeSTT && !forceIncludeSTT)) {
 			continue
 		}
-		words := extractFilteredWords(e.GetRawText(), e.GetEmoteSpans(), opts)
+		var words []string
+		if isSTT {
+			words = extractFilteredWords(e.GetRawText(), nil, opts)
+		} else {
+			user := normalizedUser(e.GetUserName(), e.GetDisplayName())
+			if shouldSkipMessage(user, e.GetChannel(), e.GetRawText(), e.GetOutcome(), false, opts, tcCfg) {
+				continue
+			}
+			words = extractFilteredWords(e.GetRawText(), e.GetEmoteSpans(), opts)
+		}
 		if len(words) == 0 {
 			continue
 		}
