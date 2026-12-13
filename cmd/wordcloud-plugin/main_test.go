@@ -60,7 +60,7 @@ func TestExtractFilteredWords(t *testing.T) {
 		{Start: 12, End: 17, Name: "Kappa"},
 	}
 	words := extractFilteredWords(raw, spans, opts)
-	require.Equal(t, []string{"hey", "check", "stream", "awesome"}, words)
+	require.Equal(t, []string{"check", "stream", "awesome"}, words)
 }
 
 func TestComputeLayoutAndRenderSVGAndPNG(t *testing.T) {
@@ -262,6 +262,8 @@ func TestVoiceTranscriptAndSTTLogSearch(t *testing.T) {
 	p.seedEntriesLocked(entries, p.opts, tcFilterLists{}, time.Now())
 	p.mu.Unlock()
 	require.Equal(t, 2, p.totalMessages)
+	require.Equal(t, 1, p.words["chat"].Count)
+	require.Nil(t, p.words["hello"])
 	require.Equal(t, 1, p.words["spoken"].Count)
 	require.Equal(t, 1, p.words["microphone"].Count)
 
