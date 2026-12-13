@@ -34,7 +34,7 @@ const (
 	quickIgnorePlaceholder = "(no words yet)"
 )
 
-var pluginVersion = "0.2.0"
+var pluginVersion = "0.3.0"
 
 var (
 	urlRe     = regexp.MustCompile(`https?://\S+`)

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
+### Added
+- Multi-layer filler filtering (`Standard`, `Strict`, and `Off` strictness modes), minimum word length (`2–8`), and minimum occurrence count (`1–10`, with a sparse-cloud fallback) under the new **Interestingness & Filler Filtering** options card.
+- Embedded English commonality down-weighting (`weight_common_words`) and cached cross-session IDF distinctiveness boosting (`boost_unique_session`, stored in `baseline_idf_v1` with a **Rebuild Past-Session Baseline** action) so stream-specific topics stand out over everyday filler.
+- Live Session **Quick Ignore** word selector and **Ignore Word** button for one-click suppression of unwanted words.
+
+### Fixed
+- Normalized curly apostrophes (`’`, `‘`, `` ` ``, `ʼ`), trimmed possessive `'s` suffixes (`printer's` → `printer`), and filtered ordinals (`8th`) plus stretched filler/laugh variants (`soooo`, `yessss`, `hahahaha`, `loooool`, `uhhhh`).
+- Applied `Ignored Words` and interestingness filters retroactively at render time across the Live Session preview, overlay `data.json`, and exports without resetting the active session.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
