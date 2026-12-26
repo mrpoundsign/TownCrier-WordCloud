@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"image"
 	"image/color"
 	"image/draw"
@@ -39,7 +40,7 @@ var pluginVersion = "0.3.0"
 var (
 	urlRe     = regexp.MustCompile(`https?://\S+`)
 	mentionRe = regexp.MustCompile(`(?:^|\s)@\S+`)
-	wordRe    = regexp.MustCompile(`[a-zA-Z0-9_']+`)
+	wordRe    = regexp.MustCompile(`[a-zA-Z0-9_']+(?:-[a-zA-Z0-9_']+)*`)
 )
 
 var defaultBots = map[string]bool{
@@ -84,8 +85,46 @@ func getFontFace(size int) font.Face {
 }
 
 type wordEntry struct {
-	Count    int
-	LastSeen time.Time
+	Count      int
+	NounCount  int
+	AdjCount   int
+	AdvCount   int
+	OtherCount int
+	LastSeen   time.Time
+}
+
+func (e *wordEntry) addTagged(pos posClass, at time.Time) {
+	e.Count++
+	switch pos {
+	case posNoun:
+		e.NounCount++
+	case posAdj:
+		e.AdjCount++
+	case posAdv:
+		e.AdvCount++
+	default:
+		e.OtherCount++
+	}
+	if at.After(e.LastSeen) {
+		e.LastSeen = at
+	}
+}
+
+func (e *wordEntry) effectiveCount(opts filterOptions) int {
+	if e == nil {
+		return 0
+	}
+	if e.NounCount+e.AdjCount+e.AdvCount+e.OtherCount == 0 || normalizeStrictness(opts.FilterStrictness) == strictnessOff {
+		return e.Count
+	}
+	cnt := e.NounCount
+	if opts.IncludeAdjectives {
+		cnt += e.AdjCount
+	}
+	if opts.IncludeAdverbs {
+		cnt += e.AdvCount
+	}
+	return cnt
 }
 
 type placedWord struct {
@@ -97,6 +136,7 @@ type placedWord struct {
 	Weight  string  `json:"weight"`
 	Color   string  `json:"color"`
 	Opacity float64 `json:"opacity"`
+	Rotate  int     `json:"rotate,omitempty"`
 }
 
 type overlayPayload struct {
@@ -117,16 +157,20 @@ type filterOptions struct {
 	IgnoreEmotes       bool
 	IgnoreBotCommands  bool
 	IgnoreMentions     bool
+	IgnoreNames        bool
 	IncludeSTT         bool
 	IgnoredUsers       string
 	IgnoredWords       string
 	FilterStrictness   string
+	IncludeAdjectives  bool
+	IncludeAdverbs     bool
 	WeightCommonWords  bool
 	BoostUniqueSession bool
 	MinWordLength      int
 	MinWordCount       int
 	FadeOverlay        bool
 	FadeSeconds        int
+	RotateWords        bool
 	MaxWords           int
 }
 
@@ -144,6 +188,7 @@ type wordCloudPlugin struct {
 	mu            sync.Mutex
 	words         map[string]*wordEntry
 	seenEventIDs  map[string]struct{}
+	seenNames     map[string]struct{}
 	totalMessages int
 	opts          filterOptions
 	tcConfig      tcFilterLists
@@ -179,6 +224,7 @@ func (p *wordCloudPlugin) Manifest() *pluginv1.Manifest {
 		Description:          "Live session chat word cloud with fading SVG OBS overlay, live preview, and historical log search.",
 		MinTowncrierVersion:  "0.5.0-beta2",
 		ApiVersion:           &pluginv1.ProtocolVersion{Major: 1, Minor: 5, Patch: 0, MinHostMinor: 4},
+		MaxMemoryMb:          128,
 		RequiredCapabilities: []string{"core.v1", "events.v1", "eventlog.v1", "exports.v1", "ui.v1", "overlay.v1", "overlay.routes.v1", "overlay.widgets.v1", "kv.v1"},
 		SubscribedEvents:     []string{"message", "stt_transcript", "stream_offline"},
 		Permissions: &pluginv1.Permissions{
@@ -211,6 +257,7 @@ func (p *wordCloudPlugin) Manifest() *pluginv1.Manifest {
 			{Key: "ignore_emotes", Label: "Ignore Emotes", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
 			{Key: "ignore_bot_commands", Label: "Ignore Bot Commands (TownCrier Config)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
 			{Key: "ignore_mentions", Label: "Ignore @mentions", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
+			{Key: "ignore_names", Label: "Ignore Usernames & First Names", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
 			{Key: "include_stt", Label: "Include Voice (STT)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
 			{Key: "ignored_users", Label: "Ignored Users (comma-separated)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_StringVal{StringVal: ""}}},
 			{Key: "ignored_words", Label: "Ignored Words (comma-separated)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_TEXT, Section: "Filters", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_StringVal{StringVal: "test"}}},
@@ -228,12 +275,15 @@ func (p *wordCloudPlugin) Manifest() *pluginv1.Manifest {
 					{Label: "Off", Value: strictnessOff},
 				},
 			},
+			{Key: "include_adjectives", Label: "Include Adjectives", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
+			{Key: "include_adverbs", Label: "Include Adverbs", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: false}}},
 			{Key: "weight_common_words", Label: "Down-weight Common English Words", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
-			{Key: "boost_unique_session", Label: "Boost Words Unique to This Stream", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
+			{Key: "boost_unique_session", Label: "Boost Words Unique to This Stream (Session IDF)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: false}}},
 			{Key: "min_word_length", Label: "Minimum Word Length", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 3}}, MinValue: 2, MaxValue: 8, Step: 1},
 			{Key: "min_word_count", Label: "Minimum Occurrences", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 1}}, MinValue: 1, MaxValue: 10, Step: 1},
 			{Key: "fade_overlay", Label: "Fade Older Words on Overlay", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: false}}},
 			{Key: "fade_seconds", Label: "Overlay Fade Window (seconds)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 180}}, MinValue: 15, MaxValue: 3600, Step: 15},
+			{Key: "rotate_words", Label: "Rotate Some Words 90°", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
 			{Key: "max_words", Label: "Max Words", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 100}}, MinValue: 10, MaxValue: 250, Step: 10},
 		},
 	}
@@ -244,21 +294,26 @@ func (p *wordCloudPlugin) Init(h *pluginsdk.Host) error {
 	p.host = h
 	p.words = make(map[string]*wordEntry)
 	p.seenEventIDs = make(map[string]struct{})
+	p.seenNames = make(map[string]struct{})
 	p.opts = filterOptions{
 		IgnoreBots:         true,
 		IgnoreBroadcaster:  true,
 		IgnoreEmotes:       true,
 		IgnoreBotCommands:  true,
 		IgnoreMentions:     true,
+		IgnoreNames:        true,
 		IncludeSTT:         true,
 		IgnoredWords:       "test",
 		FilterStrictness:   strictnessStandard,
+		IncludeAdjectives:  true,
+		IncludeAdverbs:     false,
 		WeightCommonWords:  true,
-		BoostUniqueSession: true,
+		BoostUniqueSession: false,
 		MinWordLength:      3,
 		MinWordCount:       1,
 		FadeOverlay:        false,
 		FadeSeconds:        180,
+		RotateWords:        true,
 		MaxWords:           100,
 	}
 	p.rev = 1
@@ -359,6 +414,9 @@ func (p *wordCloudPlugin) seedEntriesLocked(entries []*pluginv1.EventLogEntry, o
 	if p.seenEventIDs == nil {
 		p.seenEventIDs = make(map[string]struct{})
 	}
+	if p.seenNames == nil {
+		p.seenNames = make(map[string]struct{})
+	}
 	for _, e := range entries {
 		if e == nil {
 			continue
@@ -374,35 +432,39 @@ func (p *wordCloudPlugin) seedEntriesLocked(entries []*pluginv1.EventLogEntry, o
 				continue
 			}
 		}
-		var words []string
+		var tagged []taggedWord
 		if isSTT {
-			words = extractFilteredWords(e.GetRawText(), nil, opts)
+			tagged = extractTaggedWords(e.GetRawText(), nil, opts)
 		} else {
+			recordSeenUser(p.seenNames, e.GetUserName(), e.GetDisplayName())
 			user := normalizedUser(e.GetUserName(), e.GetDisplayName())
 			if shouldSkipMessage(user, e.GetChannel(), e.GetRawText(), e.GetOutcome(), false, opts, tcCfg) {
 				continue
 			}
-			words = extractFilteredWords(e.GetRawText(), e.GetEmoteSpans(), opts)
+			tagged = extractTaggedWords(e.GetRawText(), e.GetEmoteSpans(), opts)
 		}
-		if len(words) == 0 {
+		if len(tagged) == 0 {
 			continue
 		}
 		entryTime := fallbackNow
 		if ms := e.GetCreatedAtUnixMs(); ms > 0 {
 			entryTime = time.UnixMilli(ms)
 		}
-		for _, wl := range words {
-			entry, ok := p.words[wl]
+		hasAllowed := false
+		for _, tw := range tagged {
+			entry, ok := p.words[tw.word]
 			if !ok {
 				entry = &wordEntry{}
-				p.words[wl] = entry
+				p.words[tw.word] = entry
 			}
-			entry.Count++
-			if entryTime.After(entry.LastSeen) {
-				entry.LastSeen = entryTime
+			entry.addTagged(tw.pos, entryTime)
+			if posAllowed(tw.pos, opts) {
+				hasAllowed = true
 			}
 		}
-		p.totalMessages++
+		if hasAllowed {
+			p.totalMessages++
+		}
 		if evID != "" {
 			p.seenEventIDs[evID] = struct{}{}
 		}
@@ -425,16 +487,20 @@ func (p *wordCloudPlugin) applySettings(settings *pluginv1.SettingsMap) {
 	p.opts.IgnoreEmotes = pluginsdk.GetSettingBool(settings, "ignore_emotes", p.opts.IgnoreEmotes)
 	p.opts.IgnoreBotCommands = pluginsdk.GetSettingBool(settings, "ignore_bot_commands", p.opts.IgnoreBotCommands)
 	p.opts.IgnoreMentions = pluginsdk.GetSettingBool(settings, "ignore_mentions", p.opts.IgnoreMentions)
+	p.opts.IgnoreNames = pluginsdk.GetSettingBool(settings, "ignore_names", p.opts.IgnoreNames)
 	p.opts.IncludeSTT = pluginsdk.GetSettingBool(settings, "include_stt", p.opts.IncludeSTT)
 	p.opts.IgnoredUsers = pluginsdk.GetSettingString(settings, "ignored_users", p.opts.IgnoredUsers)
 	p.opts.IgnoredWords = pluginsdk.GetSettingString(settings, "ignored_words", p.opts.IgnoredWords)
 	p.opts.FilterStrictness = normalizeStrictness(pluginsdk.GetSettingString(settings, "filter_strictness", p.opts.FilterStrictness))
+	p.opts.IncludeAdjectives = pluginsdk.GetSettingBool(settings, "include_adjectives", p.opts.IncludeAdjectives)
+	p.opts.IncludeAdverbs = pluginsdk.GetSettingBool(settings, "include_adverbs", p.opts.IncludeAdverbs)
 	p.opts.WeightCommonWords = pluginsdk.GetSettingBool(settings, "weight_common_words", p.opts.WeightCommonWords)
 	p.opts.BoostUniqueSession = pluginsdk.GetSettingBool(settings, "boost_unique_session", p.opts.BoostUniqueSession)
 	p.opts.MinWordLength = max(2, min(8, int(pluginsdk.GetSettingNumber(settings, "min_word_length", float64(p.opts.MinWordLength)))))
 	p.opts.MinWordCount = max(1, min(10, int(pluginsdk.GetSettingNumber(settings, "min_word_count", float64(p.opts.MinWordCount)))))
 	p.opts.FadeOverlay = pluginsdk.GetSettingBool(settings, "fade_overlay", p.opts.FadeOverlay)
 	p.opts.FadeSeconds = max(15, int(pluginsdk.GetSettingNumber(settings, "fade_seconds", float64(p.opts.FadeSeconds))))
+	p.opts.RotateWords = pluginsdk.GetSettingBool(settings, "rotate_words", p.opts.RotateWords)
 	p.opts.MaxWords = min(250, max(10, int(pluginsdk.GetSettingNumber(settings, "max_words", float64(p.opts.MaxWords)))))
 }
 
@@ -519,7 +585,7 @@ func (p *wordCloudPlugin) refreshSessionBaseline(force bool) {
 			continue
 		}
 		sessionCounts := make(map[string]int)
-		accumulateEntryWords(qResp.GetEntries(), sessionCounts, baseOpts, tcCfg, false)
+		accumulateEntryWordsWithNames(qResp.GetEntries(), sessionCounts, baseOpts, tcCfg, false, nil)
 		if len(sessionCounts) == 0 {
 			continue
 		}
@@ -607,6 +673,10 @@ func (p *wordCloudPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 	evID := strings.TrimSpace(ev.GetId())
 
 	p.mu.Lock()
+	if p.seenNames == nil {
+		p.seenNames = make(map[string]struct{})
+	}
+	recordSeenUser(p.seenNames, ev.GetUserName(), ev.GetDisplayName())
 	if evID != "" {
 		if _, seen := p.seenEventIDs[evID]; seen {
 			p.mu.Unlock()
@@ -620,13 +690,13 @@ func (p *wordCloudPlugin) OnEvent(ev *pluginv1.StreamEvent) error {
 		return nil
 	}
 
-	words := extractFilteredWords(ev.GetText(), ev.GetEmoteSpans(), opts)
-	if len(words) == 0 {
+	tagged := extractTaggedWords(ev.GetText(), ev.GetEmoteSpans(), opts)
+	if len(tagged) == 0 {
 		p.mu.Unlock()
 		return nil
 	}
 
-	host, batch := p.recordLiveWordsLocked(words, evID, time.Now())
+	host, batch := p.recordLiveWordsLocked(tagged, evID, time.Now(), opts)
 	p.mu.Unlock()
 
 	if host != nil && batch != nil {
@@ -656,13 +726,13 @@ func (p *wordCloudPlugin) OnVoiceTranscript(ev *pluginv1.VoiceTranscriptEvent) e
 		}
 	}
 	opts := p.opts
-	words := extractFilteredWords(ev.GetText(), nil, opts)
-	if len(words) == 0 {
+	tagged := extractTaggedWords(ev.GetText(), nil, opts)
+	if len(tagged) == 0 {
 		p.mu.Unlock()
 		return nil
 	}
 
-	host, batch := p.recordLiveWordsLocked(words, evID, time.Now())
+	host, batch := p.recordLiveWordsLocked(tagged, evID, time.Now(), opts)
 	p.mu.Unlock()
 
 	if host != nil && batch != nil {
@@ -671,25 +741,33 @@ func (p *wordCloudPlugin) OnVoiceTranscript(ev *pluginv1.VoiceTranscriptEvent) e
 	return nil
 }
 
-func (p *wordCloudPlugin) recordLiveWordsLocked(words []string, evID string, now time.Time) (*pluginsdk.Host, *pluginv1.UIPatchBatch) {
+func (p *wordCloudPlugin) recordLiveWordsLocked(tagged []taggedWord, evID string, now time.Time, opts filterOptions) (*pluginsdk.Host, *pluginv1.UIPatchBatch) {
 	if p.words == nil {
 		p.words = make(map[string]*wordEntry)
 	}
-	for _, wl := range words {
-		entry, ok := p.words[wl]
+	hasAllowed := false
+	for _, tw := range tagged {
+		entry, ok := p.words[tw.word]
 		if !ok {
 			entry = &wordEntry{}
-			p.words[wl] = entry
+			p.words[tw.word] = entry
 		}
-		entry.Count++
-		entry.LastSeen = now
+		entry.addTagged(tw.pos, now)
+		if posAllowed(tw.pos, opts) {
+			hasAllowed = true
+		}
 	}
-	p.totalMessages++
+	if hasAllowed {
+		p.totalMessages++
+	}
 	if evID != "" {
 		if p.seenEventIDs == nil {
 			p.seenEventIDs = make(map[string]struct{})
 		}
 		p.seenEventIDs[evID] = struct{}{}
+	}
+	if !hasAllowed {
+		return nil, nil
 	}
 
 	if now.Sub(p.lastLiveRender) < time.Second {
@@ -768,6 +846,7 @@ func (p *wordCloudPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatc
 		p.mu.Lock()
 		p.words = make(map[string]*wordEntry)
 		p.seenEventIDs = make(map[string]struct{})
+		p.seenNames = make(map[string]struct{})
 		p.totalMessages = 0
 		p.lastLivePNG = nil
 		p.filteredUnique = 0
@@ -844,6 +923,10 @@ func (p *wordCloudPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatc
 		p.mu.Lock()
 		p.opts.IgnoreMentions = ev.GetBoolValue()
 		p.mu.Unlock()
+	case "opt_names":
+		p.mu.Lock()
+		p.opts.IgnoreNames = ev.GetBoolValue()
+		p.mu.Unlock()
 	case "opt_stt":
 		p.mu.Lock()
 		p.opts.IncludeSTT = ev.GetBoolValue()
@@ -859,6 +942,14 @@ func (p *wordCloudPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatc
 	case "opt_strictness":
 		p.mu.Lock()
 		p.opts.FilterStrictness = normalizeStrictness(ev.GetStringValue())
+		p.mu.Unlock()
+	case "opt_include_adj":
+		p.mu.Lock()
+		p.opts.IncludeAdjectives = ev.GetBoolValue()
+		p.mu.Unlock()
+	case "opt_include_adv":
+		p.mu.Lock()
+		p.opts.IncludeAdverbs = ev.GetBoolValue()
 		p.mu.Unlock()
 	case "opt_weight_common":
 		p.mu.Lock()
@@ -897,6 +988,10 @@ func (p *wordCloudPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatc
 	case "opt_fade_overlay":
 		p.mu.Lock()
 		p.opts.FadeOverlay = ev.GetBoolValue()
+		p.mu.Unlock()
+	case "opt_rotate_words":
+		p.mu.Lock()
+		p.opts.RotateWords = ev.GetBoolValue()
 		p.mu.Unlock()
 	case "opt_fade":
 		if n, err := strconv.Atoi(strings.TrimSpace(ev.GetStringValue())); err == nil {
@@ -1006,16 +1101,20 @@ func (p *wordCloudPlugin) saveOptions() {
 	pluginsdk.SetSettingBool(m, "ignore_emotes", opts.IgnoreEmotes)
 	pluginsdk.SetSettingBool(m, "ignore_bot_commands", opts.IgnoreBotCommands)
 	pluginsdk.SetSettingBool(m, "ignore_mentions", opts.IgnoreMentions)
+	pluginsdk.SetSettingBool(m, "ignore_names", opts.IgnoreNames)
 	pluginsdk.SetSettingBool(m, "include_stt", opts.IncludeSTT)
 	pluginsdk.SetSettingString(m, "ignored_users", opts.IgnoredUsers)
 	pluginsdk.SetSettingString(m, "ignored_words", opts.IgnoredWords)
 	pluginsdk.SetSettingString(m, "filter_strictness", normalizeStrictness(opts.FilterStrictness))
+	pluginsdk.SetSettingBool(m, "include_adjectives", opts.IncludeAdjectives)
+	pluginsdk.SetSettingBool(m, "include_adverbs", opts.IncludeAdverbs)
 	pluginsdk.SetSettingBool(m, "weight_common_words", opts.WeightCommonWords)
 	pluginsdk.SetSettingBool(m, "boost_unique_session", opts.BoostUniqueSession)
 	pluginsdk.SetSettingNumber(m, "min_word_length", float64(opts.MinWordLength))
 	pluginsdk.SetSettingNumber(m, "min_word_count", float64(opts.MinWordCount))
 	pluginsdk.SetSettingBool(m, "fade_overlay", opts.FadeOverlay)
 	pluginsdk.SetSettingNumber(m, "fade_seconds", float64(opts.FadeSeconds))
+	pluginsdk.SetSettingBool(m, "rotate_words", opts.RotateWords)
 	pluginsdk.SetSettingNumber(m, "max_words", float64(opts.MaxWords))
 	_ = host.SaveGlobalSettings(m)
 }
@@ -1072,6 +1171,7 @@ func (p *wordCloudPlugin) buildUI() *pluginv1.UINode {
 							ui.Checkbox("opt_emotes", "Ignore Emotes", p.opts.IgnoreEmotes),
 							ui.Checkbox("opt_commands", "Ignore Bot Commands (TownCrier Config)", p.opts.IgnoreBotCommands),
 							ui.Checkbox("opt_mentions", "Ignore @mentions", p.opts.IgnoreMentions),
+							ui.Checkbox("opt_names", "Ignore Usernames & First Names", p.opts.IgnoreNames),
 							ui.Checkbox("opt_stt", "Include Voice (STT)", p.opts.IncludeSTT),
 						),
 						ui.Text("tc_cfg_lbl", p.tcConfigSummary(), ui.WithWrap(), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)),
@@ -1092,8 +1192,10 @@ func (p *wordCloudPlugin) buildUI() *pluginv1.UINode {
 							ui.Select("opt_strictness", []string{"Standard", "Strict", "Off"}, strictnessLabel(p.opts.FilterStrictness)),
 						),
 						ui.Grid("opt_interest_checks", 2,
+							ui.Checkbox("opt_include_adj", "Include Adjectives", p.opts.IncludeAdjectives),
+							ui.Checkbox("opt_include_adv", "Include Adverbs", p.opts.IncludeAdverbs),
 							ui.Checkbox("opt_weight_common", "Down-weight Common English Words", p.opts.WeightCommonWords),
-							ui.Checkbox("opt_boost_session", "Boost Words Unique to This Stream", p.opts.BoostUniqueSession),
+							ui.Checkbox("opt_boost_session", "Boost Words Unique to This Stream (Session IDF)", p.opts.BoostUniqueSession),
 						),
 						ui.Grid("opt_thresh_grid", 2,
 							ui.VBox("opt_min_len_box",
@@ -1114,6 +1216,7 @@ func (p *wordCloudPlugin) buildUI() *pluginv1.UINode {
 				ui.Card("opt_display_card", "Display & Overlay", "Controls fade window on the live SVG overlay and word count limit.",
 					ui.VBox("opt_display_box",
 						ui.Checkbox("opt_fade_overlay", "Fade older words over time on overlay", p.opts.FadeOverlay),
+						ui.Checkbox("opt_rotate_words", "Rotate some words 90°", p.opts.RotateWords),
 						ui.Grid("opt_num_grid", 2,
 							ui.VBox("opt_fade_box",
 								ui.Text("opt_fade_lbl", "Overlay Fade Window (seconds)"),
@@ -1215,6 +1318,7 @@ func (p *wordCloudPlugin) generateSearchCloudOps() []*pluginv1.UIPatchOp {
 
 	const pageSize uint32 = 2000
 	counts := make(map[string]int)
+	seenNames := make(map[string]struct{})
 	msgCount := 0
 	var totalMatched int32
 	var offset uint32
@@ -1246,7 +1350,7 @@ func (p *wordCloudPlugin) generateSearchCloudOps() []*pluginv1.UIPatchOp {
 		}
 		totalMatched = resp.GetTotalCount()
 		entries := resp.GetEntries()
-		msgCount += accumulateEntryWords(entries, counts, opts, tcCfg, forceIncludeSTT)
+		msgCount += accumulateEntryWordsWithNames(entries, counts, opts, tcCfg, forceIncludeSTT, seenNames)
 
 		if !resp.GetHasMore() || len(entries) == 0 {
 			break
@@ -1258,8 +1362,9 @@ func (p *wordCloudPlugin) generateSearchCloudOps() []*pluginv1.UIPatchOp {
 		offset = next
 	}
 
-	scored := scoreWords(counts, opts, baseline, sessID > 0)
-	placed := computeScoredWordCloudLayout(scored, nil, time.Time{}, 0, false, opts.MaxWords, cloudWidth, cloudHeight)
+	ignoredNames := buildIgnoredNameSet(seenNames, opts, tcCfg)
+	scored := scoreWordsWithNames(counts, opts, baseline, sessID > 0, ignoredNames)
+	placed := computeScoredWordCloudLayout(scored, nil, time.Time{}, 0, false, opts.MaxWords, opts.RotateWords, cloudWidth, cloudHeight)
 	header := fmt.Sprintf("Chat Word Cloud (%d messages · %d unique words)", msgCount, len(scored))
 	svgBytes := renderWordCloudSVG(placed, header, cloudWidth, cloudHeight)
 	pngBytes := renderWordCloudPNG(placed, header, int(cloudWidth), int(cloudHeight))
@@ -1372,10 +1477,15 @@ func (p *wordCloudPlugin) buildLiveWordCloudArtifactsLocked(now time.Time) ([]by
 	counts := make(map[string]int, len(p.words))
 	lastSeen := make(map[string]time.Time, len(p.words))
 	for w, e := range p.words {
-		counts[w] = e.Count
+		cnt := e.effectiveCount(p.opts)
+		if cnt <= 0 {
+			continue
+		}
+		counts[w] = cnt
 		lastSeen[w] = e.LastSeen
 	}
-	scored := scoreWords(counts, p.opts, p.baseline, true)
+	ignoredNames := buildIgnoredNameSet(p.seenNames, p.opts, p.tcConfig)
+	scored := scoreWordsWithNames(counts, p.opts, p.baseline, true, ignoredNames)
 	p.filteredUnique = len(scored)
 	limit := min(25, len(scored))
 	topWords := make([]string, 0, limit)
@@ -1391,7 +1501,7 @@ func (p *wordCloudPlugin) buildLiveWordCloudArtifactsLocked(now time.Time) ([]by
 		p.selectedIgnoreWord = topWords[0]
 	}
 
-	placed := computeScoredWordCloudLayout(scored, lastSeen, now, p.opts.FadeSeconds, false, p.opts.MaxWords, cloudWidth, cloudHeight)
+	placed := computeScoredWordCloudLayout(scored, lastSeen, now, p.opts.FadeSeconds, false, p.opts.MaxWords, p.opts.RotateWords, cloudWidth, cloudHeight)
 	header := fmt.Sprintf("Live Session Word Cloud (%d messages · %d unique words)", p.totalMessages, len(scored))
 	return renderWordCloudSVG(placed, header, cloudWidth, cloudHeight), renderWordCloudPNG(placed, header, int(cloudWidth), int(cloudHeight))
 }
@@ -1431,11 +1541,16 @@ func (p *wordCloudPlugin) buildOverlayPayloadLocked(now time.Time, applyFade boo
 	counts := make(map[string]int, len(p.words))
 	lastSeen := make(map[string]time.Time, len(p.words))
 	for w, e := range p.words {
-		counts[w] = e.Count
+		cnt := e.effectiveCount(p.opts)
+		if cnt <= 0 {
+			continue
+		}
+		counts[w] = cnt
 		lastSeen[w] = e.LastSeen
 	}
-	scored := scoreWords(counts, p.opts, p.baseline, true)
-	placed := computeScoredWordCloudLayout(scored, lastSeen, now, p.opts.FadeSeconds, applyFade, p.opts.MaxWords, cloudWidth, cloudHeight)
+	ignoredNames := buildIgnoredNameSet(p.seenNames, p.opts, p.tcConfig)
+	scored := scoreWordsWithNames(counts, p.opts, p.baseline, true, ignoredNames)
+	placed := computeScoredWordCloudLayout(scored, lastSeen, now, p.opts.FadeSeconds, applyFade, p.opts.MaxWords, p.opts.RotateWords, cloudWidth, cloudHeight)
 	return overlayPayload{
 		Width:         cloudWidth,
 		Height:        cloudHeight,
@@ -1559,6 +1674,10 @@ func stripEmoteSpans(text string, spans []*pluginv1.EmoteSpan) string {
 }
 
 func accumulateEntryWords(entries []*pluginv1.EventLogEntry, counts map[string]int, opts filterOptions, tcCfg tcFilterLists, forceIncludeSTT bool) int {
+	return accumulateEntryWordsWithNames(entries, counts, opts, tcCfg, forceIncludeSTT, nil)
+}
+
+func accumulateEntryWordsWithNames(entries []*pluginv1.EventLogEntry, counts map[string]int, opts filterOptions, tcCfg tcFilterLists, forceIncludeSTT bool, seenNames map[string]struct{}) int {
 	msgCount := 0
 	for _, e := range entries {
 		if e == nil {
@@ -1573,6 +1692,7 @@ func accumulateEntryWords(entries []*pluginv1.EventLogEntry, counts map[string]i
 		if isSTT {
 			words = extractFilteredWords(e.GetRawText(), nil, opts)
 		} else {
+			recordSeenUser(seenNames, e.GetUserName(), e.GetDisplayName())
 			user := normalizedUser(e.GetUserName(), e.GetDisplayName())
 			if shouldSkipMessage(user, e.GetChannel(), e.GetRawText(), e.GetOutcome(), false, opts, tcCfg) {
 				continue
@@ -1590,12 +1710,21 @@ func accumulateEntryWords(entries []*pluginv1.EventLogEntry, counts map[string]i
 	return msgCount
 }
 
-func computeWordCloudLayout(counts map[string]int, lastSeen map[string]time.Time, now time.Time, fadeSeconds int, applyFade bool, maxWords int, width, height float64) []placedWord {
-	scored := scoreWords(counts, filterOptions{FilterStrictness: strictnessOff, MinWordLength: 1}, nil, false)
-	return computeScoredWordCloudLayout(scored, lastSeen, now, fadeSeconds, applyFade, maxWords, width, height)
+func shouldRotateWord(word string, idx int, tw, maxVertH float64) bool {
+	if idx == 0 || tw > maxVertH {
+		return false
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(word))
+	return h.Sum32()%100 < 30
 }
 
-func computeScoredWordCloudLayout(scored []scoredWord, lastSeen map[string]time.Time, now time.Time, fadeSeconds int, applyFade bool, maxWords int, width, height float64) []placedWord {
+func computeWordCloudLayout(counts map[string]int, lastSeen map[string]time.Time, now time.Time, fadeSeconds int, applyFade bool, maxWords int, width, height float64) []placedWord {
+	scored := scoreWords(counts, filterOptions{FilterStrictness: strictnessOff, MinWordLength: 1}, nil, false)
+	return computeScoredWordCloudLayout(scored, lastSeen, now, fadeSeconds, applyFade, maxWords, true, width, height)
+}
+
+func computeScoredWordCloudLayout(scored []scoredWord, lastSeen map[string]time.Time, now time.Time, fadeSeconds int, applyFade bool, maxWords int, rotateWords bool, width, height float64) []placedWord {
 	if len(scored) == 0 {
 		return nil
 	}
@@ -1641,35 +1770,59 @@ func computeScoredWordCloudLayout(scored []scoredWord, lastSeen map[string]time.
 			}
 		}
 
-		angle := float64(idx) * 0.7
-		radius := 0.0
-		for range 2000 {
-			x := cx + radius*math.Cos(angle) - tw/2
-			y := cy + radius*math.Sin(angle) - th/2
-			if x >= 20 && x+tw <= width-20 && y >= 40 && y+th <= height-20 {
-				if !svgOverlaps(x, y, tw, th, placedBoxes) {
-					placedBoxes = append(placedBoxes, svgBox{x, y, tw, th})
-					weight := "400"
-					if fontSize >= 32 {
-						weight = "700"
-					} else if fontSize >= 22 {
-						weight = "600"
-					}
-					out = append(out, placedWord{
-						Word:    it.word,
-						Count:   it.count,
-						X:       x + tw/2,
-						Y:       y + th*0.82,
-						Size:    fontSize,
-						Weight:  weight,
-						Color:   palette[idx%len(palette)],
-						Opacity: math.Round(opacity*100) / 100,
-					})
-					break
-				}
+		weight := "400"
+		if fontSize >= 32 {
+			weight = "700"
+		} else if fontSize >= 22 {
+			weight = "600"
+		}
+
+		orientations := []int{0}
+		if rotateWords && shouldRotateWord(it.word, idx, tw, height-80) {
+			orientations = []int{-90, 0}
+		}
+
+		placed := false
+		for _, rot := range orientations {
+			bw, bh := tw, th
+			if rot == -90 {
+				bw, bh = th, tw
 			}
-			angle += 0.25
-			radius += 0.35
+			angle := float64(idx) * 0.7
+			radius := 0.0
+			for range 2000 {
+				x := cx + radius*math.Cos(angle) - bw/2
+				y := cy + radius*math.Sin(angle) - bh/2
+				if x >= 20 && x+bw <= width-20 && y >= 40 && y+bh <= height-20 {
+					if !svgOverlaps(x, y, bw, bh, placedBoxes) {
+						placedBoxes = append(placedBoxes, svgBox{x, y, bw, bh})
+						anchorX := x + tw/2
+						anchorY := y + th*0.82
+						if rot == -90 {
+							anchorX = x + th*0.82
+							anchorY = y + tw/2
+						}
+						out = append(out, placedWord{
+							Word:    it.word,
+							Count:   it.count,
+							X:       anchorX,
+							Y:       anchorY,
+							Size:    fontSize,
+							Weight:  weight,
+							Color:   palette[idx%len(palette)],
+							Opacity: math.Round(opacity*100) / 100,
+							Rotate:  rot,
+						})
+						placed = true
+						break
+					}
+				}
+				angle += 0.25
+				radius += 0.35
+			}
+			if placed {
+				break
+			}
 		}
 	}
 	return out
@@ -1681,9 +1834,13 @@ func renderWordCloudSVG(placed []placedWord, header string, width, height float6
 	}
 	var elems strings.Builder
 	for _, pw := range placed {
+		var xform string
+		if pw.Rotate != 0 {
+			xform = fmt.Sprintf(` transform="rotate(%d %.1f %.1f)"`, pw.Rotate, pw.X, pw.Y)
+		}
 		fmt.Fprintf(&elems,
-			`<text x="%.1f" y="%.1f" font-family="Segoe UI, Inter, sans-serif" font-size="%d" font-weight="%s" fill="%s" fill-opacity="%.2f" text-anchor="middle">%s</text>`,
-			pw.X, pw.Y, pw.Size, pw.Weight, pw.Color, pw.Opacity, pw.Word,
+			`<text x="%.1f" y="%.1f" font-family="Segoe UI, Inter, sans-serif" font-size="%d" font-weight="%s" fill="%s" fill-opacity="%.2f" text-anchor="middle"%s>%s</text>`,
+			pw.X, pw.Y, pw.Size, pw.Weight, pw.Color, pw.Opacity, xform, pw.Word,
 		)
 	}
 	svg := fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %.0f %.0f" width="%.0f" height="%.0f">
@@ -1718,6 +1875,10 @@ func renderWordCloudPNG(placed []placedWord, header string, width, height int) [
 			continue
 		}
 		col := parseHexRGBA(pw.Color, pw.Opacity)
+		if pw.Rotate == -90 {
+			drawRotatedWord(img, face, pw.Word, col, pw.X, pw.Y)
+			continue
+		}
 		adv := font.MeasureString(face, pw.Word)
 		startX := int(pw.X) - adv.Round()/2
 		d := &font.Drawer{
@@ -1734,6 +1895,61 @@ func renderWordCloudPNG(placed []placedWord, header string, width, height int) [
 		return nil
 	}
 	return buf.Bytes()
+}
+
+func drawRotatedWord(dst *image.RGBA, face font.Face, word string, col color.RGBA, anchorX, anchorY float64) {
+	adv := font.MeasureString(face, word)
+	metrics := face.Metrics()
+	ascent := metrics.Ascent.Ceil()
+	descent := metrics.Descent.Ceil()
+	sw := adv.Round() + 8
+	sh := ascent + descent + 4
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+	scratch := image.NewRGBA(image.Rect(0, 0, sw, sh))
+	syBase := ascent + 2
+	d := &font.Drawer{
+		Dst:  scratch,
+		Src:  image.NewUniform(col),
+		Face: face,
+		Dot:  fixed.P(4, syBase),
+	}
+	d.DrawString(word)
+
+	sxMid := 4 + adv.Round()/2
+	ax := int(math.Round(anchorX))
+	ay := int(math.Round(anchorY))
+	dstBounds := dst.Bounds()
+	for sy := range sh {
+		dy := sy - syBase
+		tx := ax + dy
+		if tx < dstBounds.Min.X || tx >= dstBounds.Max.X {
+			continue
+		}
+		for sx := range sw {
+			c := scratch.RGBAAt(sx, sy)
+			if c.A == 0 {
+				continue
+			}
+			ty := ay - (sx - sxMid)
+			if ty < dstBounds.Min.Y || ty >= dstBounds.Max.Y {
+				continue
+			}
+			if c.A == 255 {
+				dst.SetRGBA(tx, ty, c)
+				continue
+			}
+			bg := dst.RGBAAt(tx, ty)
+			invA := uint32(255 - c.A)
+			dst.SetRGBA(tx, ty, color.RGBA{
+				R: uint8(min(255, uint32(c.R)+uint32(bg.R)*invA/255)),
+				G: uint8(min(255, uint32(c.G)+uint32(bg.G)*invA/255)),
+				B: uint8(min(255, uint32(c.B)+uint32(bg.B)*invA/255)),
+				A: uint8(min(255, uint32(c.A)+uint32(bg.A)*invA/255)),
+			})
+		}
+	}
 }
 
 func parseHexRGBA(hexStr string, opacity float64) color.RGBA {
@@ -1809,6 +2025,11 @@ async function refresh() {
       }
       el.setAttribute("x", item.x.toFixed(1));
       el.setAttribute("y", item.y.toFixed(1));
+      if (item.rotate) {
+        el.setAttribute("transform", "rotate(" + item.rotate + " " + item.x.toFixed(1) + " " + item.y.toFixed(1) + ")");
+      } else {
+        el.removeAttribute("transform");
+      }
       el.setAttribute("font-size", item.size);
       el.setAttribute("font-weight", item.weight || "700");
       el.setAttribute("fill", item.color || "#38BDF8");

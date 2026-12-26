@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"image/color"
 	"image/png"
 	"strings"
 	"testing"
@@ -51,16 +53,17 @@ func TestShouldSkipMessage(t *testing.T) {
 
 func TestExtractFilteredWords(t *testing.T) {
 	opts := filterOptions{
-		IgnoreEmotes:   true,
-		IgnoreMentions: true,
-		IgnoredWords:   "test,testing",
+		IgnoreEmotes:      true,
+		IgnoreMentions:    true,
+		IncludeAdjectives: true,
+		IgnoredWords:      "test,testing",
 	}
 	raw := "Hey @friend Kappa check https://example.com test stream awesome!"
 	spans := []*pluginv1.EmoteSpan{
 		{Start: 12, End: 17, Name: "Kappa"},
 	}
 	words := extractFilteredWords(raw, spans, opts)
-	require.Equal(t, []string{"check", "stream", "awesome"}, words)
+	require.Equal(t, []string{"stream", "awesome"}, words)
 }
 
 func TestComputeLayoutAndRenderSVGAndPNG(t *testing.T) {
@@ -99,6 +102,7 @@ func TestComputeLayoutAndRenderSVGAndPNG(t *testing.T) {
 func TestManifestOverlayWidgetPercentageBounds(t *testing.T) {
 	p := &wordCloudPlugin{}
 	man := p.Manifest()
+	require.GreaterOrEqual(t, man.GetMaxMemoryMb(), uint32(128))
 	require.Len(t, man.GetOverlayWidgets(), 1)
 	w := man.GetOverlayWidgets()[0]
 	require.GreaterOrEqual(t, w.GetDefaultW(), 10.0)
@@ -264,7 +268,7 @@ func TestVoiceTranscriptAndSTTLogSearch(t *testing.T) {
 	require.Equal(t, 2, p.totalMessages)
 	require.Equal(t, 1, p.words["chat"].Count)
 	require.Nil(t, p.words["hello"])
-	require.Equal(t, 1, p.words["spoken"].Count)
+	require.Nil(t, p.words["spoken"])
 	require.Equal(t, 1, p.words["microphone"].Count)
 
 	// Duplicate stt_transcript matching seeded ID must not double-count.
@@ -273,7 +277,7 @@ func TestVoiceTranscriptAndSTTLogSearch(t *testing.T) {
 		Text: "spoken microphone stream",
 	}))
 	require.Equal(t, 2, p.totalMessages)
-	require.Equal(t, 1, p.words["spoken"].Count)
+	require.Equal(t, 1, p.words["microphone"].Count)
 
 	// Standalone wake-word arming event must be ignored.
 	require.NoError(t, p.OnVoiceTranscript(&pluginv1.VoiceTranscriptEvent{
@@ -289,7 +293,8 @@ func TestVoiceTranscriptAndSTTLogSearch(t *testing.T) {
 		Text: "printing awesome prototype",
 	}))
 	require.Equal(t, 3, p.totalMessages)
-	require.Equal(t, 1, p.words["printing"].Count)
+	require.Nil(t, p.words["printing"])
+	require.Equal(t, 1, p.words["awesome"].Count)
 	require.Equal(t, 1, p.words["prototype"].Count)
 
 	// When IncludeSTT is disabled, live OnVoiceTranscript is ignored.
@@ -312,5 +317,74 @@ func TestVoiceTranscriptAndSTTLogSearch(t *testing.T) {
 	countsForced := make(map[string]int)
 	matchedForced := accumulateEntryWords(entries, countsForced, p.opts, tcFilterLists{}, true)
 	require.Equal(t, 2, matchedForced)
-	require.Equal(t, 1, countsForced["spoken"])
+	require.Equal(t, 1, countsForced["microphone"])
+}
+
+func TestRotatedWordCloudLayoutAndRendering(t *testing.T) {
+	p := &wordCloudPlugin{}
+	require.NoError(t, p.Init(nil))
+	require.True(t, p.opts.RotateWords)
+
+	var foundRotate bool
+	for _, f := range p.Manifest().GetGlobalSettingsSchema() {
+		if f.GetKey() == "rotate_words" {
+			foundRotate = true
+			require.True(t, f.GetDefaultValue().GetBoolVal())
+		}
+	}
+	require.True(t, foundRotate)
+
+	scored := make([]scoredWord, 0, 30)
+	for i := range 30 {
+		scored = append(scored, scoredWord{
+			word:  fmt.Sprintf("topic%02d", i),
+			count: 35 - i,
+			score: float64(35 - i),
+		})
+	}
+
+	placed1 := computeScoredWordCloudLayout(scored, nil, time.Time{}, 0, false, 100, true, cloudWidth, cloudHeight)
+	placed2 := computeScoredWordCloudLayout(scored, nil, time.Time{}, 0, false, 100, true, cloudWidth, cloudHeight)
+	require.Len(t, placed1, 30)
+	require.Equal(t, 0, placed1[0].Rotate, "top word must remain horizontal")
+
+	var firstRotated *placedWord
+	for i := range placed1 {
+		require.Equal(t, placed1[i].Rotate, placed2[i].Rotate, "rotation must be deterministic per word")
+		if placed1[i].Rotate == -90 && firstRotated == nil {
+			firstRotated = &placed1[i]
+		}
+	}
+	require.NotNil(t, firstRotated, "expected at least one -90 rotated word")
+
+	svgBytes := renderWordCloudSVG(placed1, "Rotated Cloud", cloudWidth, cloudHeight)
+	require.Contains(t, string(svgBytes), `transform="rotate(-90 `)
+
+	pngBytes := renderWordCloudPNG(placed1, "Rotated Cloud", int(cloudWidth), int(cloudHeight))
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	require.NoError(t, err)
+
+	bg := color.RGBA{R: 15, G: 23, B: 42, A: 255}
+	minX := max(0, int(firstRotated.X)-firstRotated.Size)
+	maxX := min(int(cloudWidth)-1, int(firstRotated.X)+firstRotated.Size)
+	minY := max(0, int(firstRotated.Y)-len(firstRotated.Word)*firstRotated.Size)
+	maxY := min(int(cloudHeight)-1, int(firstRotated.Y)+len(firstRotated.Word)*firstRotated.Size)
+	hasInk := false
+	for y := minY; y <= maxY && !hasInk; y++ {
+		for x := minX; x <= maxX; x++ {
+			c := color.RGBAModel.Convert(img.At(x, y)).(color.RGBA)
+			if c != bg {
+				hasInk = true
+				break
+			}
+		}
+	}
+	require.True(t, hasInk, "expected non-background pixels inside rotated word %q bounding region", firstRotated.Word)
+
+	flat := computeScoredWordCloudLayout(scored, nil, time.Time{}, 0, false, 100, false, cloudWidth, cloudHeight)
+	for _, pw := range flat {
+		require.Equal(t, 0, pw.Rotate)
+	}
+	flatSVG := renderWordCloudSVG(flat, "Flat Cloud", cloudWidth, cloudHeight)
+	require.NotContains(t, string(flatSVG), `transform="rotate(`)
 }

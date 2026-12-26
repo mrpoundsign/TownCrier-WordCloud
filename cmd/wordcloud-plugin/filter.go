@@ -5,8 +5,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-
-	"github.com/mrpoundsign/TownCrier/pkg/pluginv1"
 )
 
 const (
@@ -16,15 +14,20 @@ const (
 )
 
 var (
-	ordinalRe     = regexp.MustCompile(`^[0-9]+(?:st|nd|rd|th)$`)
-	laughFillerRe = regexp.MustCompile(`^(?:a?ha+h[ha]*|he+h[he]*|bw?a?ha+[ha]*|lo+l+|lma+o+|lmfa+o+)$`)
-	apostropheRep = strings.NewReplacer(
+	ordinalRe            = regexp.MustCompile(`^[0-9]+(?:st|nd|rd|th)$`)
+	laughFillerRe        = regexp.MustCompile(`^(?:a?ha+h[ha]*|he+h[he]*|bw?a?ha+[ha]*|lo+l+|lma+o+|lmfa+o+)$`)
+	brokenSuffixHyphenRe = regexp.MustCompile(`(?i)\b([a-z]{2,})-(ing|ed|er|est|ly|tion|sion|ment|ness|ful|less|able|ible)\b`)
+	apostropheRep        = strings.NewReplacer(
 		"\u2019", "'",
 		"\u2018", "'",
 		"`", "'",
 		"\u02bc", "'",
 	)
 )
+
+func rejoinBrokenHyphenSuffixes(s string) string {
+	return brokenSuffixHyphenRe.ReplaceAllString(s, "$1$2")
+}
 
 const standardStopwordsRaw = `
 the be to of and a in that have it for not on with he as you do at this but his by from
@@ -34,16 +37,31 @@ could them see other than then now look only come its over think also back after
 two how our work first well way even new want because any these give day most us
 is are am was were been being has had did does doing
 
+i me my mine myself we us our ours ourselves
+you your yours yourself yourselves he him his himself she her hers herself
+it its itself they them their theirs themselves
+who whom whose which what this that these those ones
+if else and or but nor yet so though although whereas unless until while because since
+than whether once whenever wherever
+all both each every either neither more most much many few several less least enough
+such other others another own same very too
+in on at to for of with from by down up above below before after near via per despite
+onto upon throughout towards toward within without across along around behind beside
+besides beyond during except inside outside under between among against through off over into about
+
 i'm im you're youre he's hes she's shes it's its we're were they're theyre
 i've ive you've youve we've weve they've theyve
 i'll you'll youll he'll she'll it'll itll we'll they'll theyll
-i'd you'd youd he'd hed she'd it'd we'd they'd theyd
+who'll that'll there'll what'll
+i'd you'd youd he'd hed she'd it'd we'd they'd theyd who'd what'd that'd there'd
+should've shouldve would've wouldve could've couldve might've mightve must've mustve who've
 don't dont doesn't doesnt didn't didnt can't cant won't wont wouldn't wouldnt
 couldn't couldnt shouldn't shouldnt haven't havent hasn't hasnt hadn't hadnt
 isn't isnt aren't arent wasn't wasnt weren't werent ain't aint
+n't nt
 let's lets what's whats that's thats there's theres here's heres
 who's whos where's wheres when's whens why's whys how's hows
-y'all yall o'clock
+y'all yall o'clock ma'am
 
 going went gone getting got gotten making made taking took taken
 coming came seeing saw seen looking looks looked saying said telling told
@@ -55,18 +73,22 @@ talking talked talk starting started start turning turned turn
 moving moved running ran setting set showing showed shown
 hearing heard waiting waited wait holding held
 guess guessing guessed suppose hope hoping hoped figure figuring figured
-remember happen happened happening might must shall may chatting
+remember happen happened happening might must shall may should ought chatting
 
 um uh hmm mhm huh ah oh oof wow whoa woah yeah yep yup yes nah nope
 ok okay alright sure fine anyway anyways basically actually literally
 honestly obviously totally definitely probably possibly maybe perhaps
 really pretty super quite rather exactly clearly simply seriously certainly
+already almost always never ever often sometimes usually normally generally
+still again back away now then here there everywhere somewhere nowhere
+just only also even
 whatever kinda sorta gonna wanna gotta dunno lemme gimme cuz cos tho
 hey hello hiya howdy sup wassup bye goodbye cya later
 thanks thank thx tysm please pls plz sorry sry welcome cheers
 guys folks dude bro bruh man mate
 lol lmao lmfao rofl haha hahaha hehe omg wtf wth idk imo imho tbh ngl btw fyi
 smh irl afk brb ggs ggwp rip
+uh-oh mm-hmm uh-huh nuh-uh huh-uh ing
 
 thing things stuff something anything everything nothing
 someone anyone everyone somebody anybody everybody nobody
@@ -198,14 +220,26 @@ func collapseRuns(s string, maxRun int) string {
 	return b.String()
 }
 
+func isCliticFragment(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "n't", "nt", "'s", "'re", "'ve", "'ll", "'d", "'m", "'t":
+		return true
+	default:
+		return false
+	}
+}
+
 func normalizeToken(raw string) string {
-	wl := strings.Trim(strings.ToLower(raw), "'_")
-	if wl == "" {
+	if isCliticFragment(raw) {
+		return ""
+	}
+	wl := strings.Trim(strings.ToLower(raw), "'_-")
+	if wl == "" || isCliticFragment(wl) || strings.Contains(wl, "--") {
 		return ""
 	}
 	if strings.HasSuffix(wl, "'s") && len(wl) > 3 && !standardStopwords[wl] {
 		wl = strings.TrimSuffix(wl, "'s")
-		wl = strings.Trim(wl, "'_")
+		wl = strings.Trim(wl, "'_-")
 	}
 	return wl
 }
@@ -264,36 +298,6 @@ func isFilteredWord(wl string, opts filterOptions, customStop map[string]bool) b
 	return false
 }
 
-func extractFilteredWords(raw string, spans []*pluginv1.EmoteSpan, opts filterOptions) []string {
-	cleaned := strings.TrimSpace(raw)
-	if cleaned == "" {
-		return nil
-	}
-	if opts.IgnoreEmotes && len(spans) > 0 {
-		cleaned = stripEmoteSpans(cleaned, spans)
-	}
-	cleaned = urlRe.ReplaceAllString(cleaned, " ")
-	if opts.IgnoreMentions {
-		cleaned = mentionRe.ReplaceAllString(cleaned, " ")
-	}
-	cleaned = normalizeApostrophes(cleaned)
-	customStop := parseCSVSet(opts.IgnoredWords)
-
-	matches := wordRe.FindAllString(cleaned, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(matches))
-	for _, w := range matches {
-		wl := normalizeToken(w)
-		if wl == "" || isFilteredWord(wl, opts, customStop) {
-			continue
-		}
-		out = append(out, wl)
-	}
-	return out
-}
-
 type sessionIDFProfile struct {
 	TotalSessions int            `json:"total_sessions"`
 	DocFreq       map[string]int `json:"doc_freq"`
@@ -327,10 +331,15 @@ func sessionIDFMultiplier(word string, profile *sessionIDFProfile) float64 {
 }
 
 func scoreWords(counts map[string]int, opts filterOptions, baseline *sessionIDFProfile, applySessionIDF bool) []scoredWord {
+	return scoreWordsWithNames(counts, opts, baseline, applySessionIDF, nil)
+}
+
+func scoreWordsWithNames(counts map[string]int, opts filterOptions, baseline *sessionIDFProfile, applySessionIDF bool, ignoredNames map[string]bool) []scoredWord {
 	if len(counts) == 0 {
 		return nil
 	}
 	customStop := parseCSVSet(opts.IgnoredWords)
+	filterNames := opts.IgnoreNames && normalizeStrictness(opts.FilterStrictness) != strictnessOff
 	type candidate struct {
 		word  string
 		count int
@@ -344,7 +353,31 @@ func scoreWords(counts map[string]int, opts filterOptions, baseline *sessionIDFP
 		if wl == "" || isFilteredWord(wl, opts, customStop) {
 			continue
 		}
+		if filterNames && isFilteredName(wl, ignoredNames) {
+			continue
+		}
 		merged[wl] += cnt
+	}
+	if normalizeStrictness(opts.FilterStrictness) != strictnessOff {
+		keys := make([]string, 0, len(merged))
+		for w := range merged {
+			keys = append(keys, w)
+		}
+		sort.Strings(keys)
+		for _, w := range keys {
+			s := singularizeNoun(w)
+			if s == w {
+				continue
+			}
+			if customStop[s] || (filterNames && isFilteredName(s, ignoredNames)) {
+				delete(merged, w)
+				continue
+			}
+			if _, exists := merged[s]; exists {
+				merged[s] += merged[w]
+				delete(merged, w)
+			}
+		}
 	}
 	if len(merged) == 0 {
 		return nil
