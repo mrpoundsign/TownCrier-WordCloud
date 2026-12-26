@@ -31,6 +31,12 @@ import (
 const (
 	cloudWidth            = 960.0
 	cloudHeight           = 560.0
+	minOverlayWidth       = 200
+	maxOverlayWidth       = 3840
+	minOverlayHeight      = 150
+	maxOverlayHeight      = 2160
+	overlaySizeModeAuto   = "auto"
+	overlaySizeModeCustom = "custom"
 	baselineKVKey         = "baseline_idf_v1"
 	quickIgnorePlaceholder = "(no words yet)"
 )
@@ -142,6 +148,7 @@ type placedWord struct {
 type overlayPayload struct {
 	Width         float64      `json:"width"`
 	Height        float64      `json:"height"`
+	SizeMode      string       `json:"size_mode,omitempty"`
 	TotalMessages int          `json:"total_messages"`
 	UniqueWords   int          `json:"unique_words"`
 	Words         []placedWord `json:"words"`
@@ -168,6 +175,9 @@ type filterOptions struct {
 	BoostUniqueSession bool
 	MinWordLength      int
 	MinWordCount       int
+	OverlaySizeMode    string
+	OverlayWidth       int
+	OverlayHeight      int
 	FadeOverlay        bool
 	FadeSeconds        int
 	RotateWords        bool
@@ -249,6 +259,89 @@ func (p *wordCloudPlugin) Manifest() *pluginv1.Manifest {
 				DefaultH:    40,
 				MinW:        15,
 				MinH:        15,
+				StyleSchema: []*pluginv1.SettingField{
+					{
+						Key:     "overlay_size_mode",
+						Label:   "Overlay Size Mode",
+						Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT,
+						Section: "Dimensions",
+						DefaultValue: &pluginv1.SettingValue{
+							Kind: &pluginv1.SettingValue_StringVal{StringVal: overlaySizeModeAuto},
+						},
+						Options: []*pluginv1.SelectOption{
+							{Label: "Auto (Fit Box / Browser)", Value: overlaySizeModeAuto},
+							{Label: "Custom Dimensions", Value: overlaySizeModeCustom},
+						},
+					},
+					{
+						Key:      "overlay_width",
+						Label:    "Custom Width (px)",
+						Type:     pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER,
+						Section:  "Dimensions",
+						Help:     "Used when Overlay Size Mode is Custom Dimensions.",
+						DefaultValue: &pluginv1.SettingValue{
+							Kind: &pluginv1.SettingValue_NumberVal{NumberVal: cloudWidth},
+						},
+						MinValue: minOverlayWidth,
+						MaxValue: maxOverlayWidth,
+						Step:     10,
+					},
+					{
+						Key:      "overlay_height",
+						Label:    "Custom Height (px)",
+						Type:     pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER,
+						Section:  "Dimensions",
+						Help:     "Used when Overlay Size Mode is Custom Dimensions.",
+						DefaultValue: &pluginv1.SettingValue{
+							Kind: &pluginv1.SettingValue_NumberVal{NumberVal: cloudHeight},
+						},
+						MinValue: minOverlayHeight,
+						MaxValue: maxOverlayHeight,
+						Step:     10,
+					},
+					{
+						Key:     "fade_overlay",
+						Label:   "Fade Older Words on Overlay",
+						Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+						Section: "Display",
+						DefaultValue: &pluginv1.SettingValue{
+							Kind: &pluginv1.SettingValue_BoolVal{BoolVal: false},
+						},
+					},
+					{
+						Key:     "fade_seconds",
+						Label:   "Overlay Fade Window (seconds)",
+						Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER,
+						Section: "Display",
+						DefaultValue: &pluginv1.SettingValue{
+							Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 180},
+						},
+						MinValue: 15,
+						MaxValue: 3600,
+						Step:     15,
+					},
+					{
+						Key:     "rotate_words",
+						Label:   "Rotate Some Words 90°",
+						Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL,
+						Section: "Display",
+						DefaultValue: &pluginv1.SettingValue{
+							Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true},
+						},
+					},
+					{
+						Key:     "max_words",
+						Label:   "Max Words",
+						Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER,
+						Section: "Display",
+						DefaultValue: &pluginv1.SettingValue{
+							Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 100},
+						},
+						MinValue: 10,
+						MaxValue: 250,
+						Step:     10,
+					},
+				},
 			},
 		},
 		GlobalSettingsSchema: []*pluginv1.SettingField{
@@ -281,6 +374,21 @@ func (p *wordCloudPlugin) Manifest() *pluginv1.Manifest {
 			{Key: "boost_unique_session", Label: "Boost Words Unique to This Stream (Session IDF)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: false}}},
 			{Key: "min_word_length", Label: "Minimum Word Length", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 3}}, MinValue: 2, MaxValue: 8, Step: 1},
 			{Key: "min_word_count", Label: "Minimum Occurrences", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Interestingness", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 1}}, MinValue: 1, MaxValue: 10, Step: 1},
+			{
+				Key:     "overlay_size_mode",
+				Label:   "Overlay Size Mode",
+				Type:    pluginv1.SettingFieldType_SETTING_FIELD_TYPE_SELECT,
+				Section: "Display",
+				DefaultValue: &pluginv1.SettingValue{
+					Kind: &pluginv1.SettingValue_StringVal{StringVal: overlaySizeModeAuto},
+				},
+				Options: []*pluginv1.SelectOption{
+					{Label: "Auto (Fit Box / Browser)", Value: overlaySizeModeAuto},
+					{Label: "Custom Dimensions", Value: overlaySizeModeCustom},
+				},
+			},
+			{Key: "overlay_width", Label: "Custom Width (px)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: cloudWidth}}, MinValue: minOverlayWidth, MaxValue: maxOverlayWidth, Step: 10},
+			{Key: "overlay_height", Label: "Custom Height (px)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: cloudHeight}}, MinValue: minOverlayHeight, MaxValue: maxOverlayHeight, Step: 10},
 			{Key: "fade_overlay", Label: "Fade Older Words on Overlay", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: false}}},
 			{Key: "fade_seconds", Label: "Overlay Fade Window (seconds)", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_NUMBER, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_NumberVal{NumberVal: 180}}, MinValue: 15, MaxValue: 3600, Step: 15},
 			{Key: "rotate_words", Label: "Rotate Some Words 90°", Type: pluginv1.SettingFieldType_SETTING_FIELD_TYPE_BOOL, Section: "Display", DefaultValue: &pluginv1.SettingValue{Kind: &pluginv1.SettingValue_BoolVal{BoolVal: true}}},
@@ -311,6 +419,9 @@ func (p *wordCloudPlugin) Init(h *pluginsdk.Host) error {
 		BoostUniqueSession: false,
 		MinWordLength:      3,
 		MinWordCount:       1,
+		OverlaySizeMode:    overlaySizeModeAuto,
+		OverlayWidth:       int(cloudWidth),
+		OverlayHeight:      int(cloudHeight),
 		FadeOverlay:        false,
 		FadeSeconds:        180,
 		RotateWords:        true,
@@ -476,6 +587,100 @@ func (p *wordCloudPlugin) OnGlobalSettings(settings *pluginv1.SettingsMap) error
 	return nil
 }
 
+func normalizeOverlaySizeMode(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case overlaySizeModeCustom, "custom dimensions":
+		return overlaySizeModeCustom
+	default:
+		return overlaySizeModeAuto
+	}
+}
+
+func overlaySizeModeLabel(mode string) string {
+	if normalizeOverlaySizeMode(mode) == overlaySizeModeCustom {
+		return "Custom Dimensions"
+	}
+	return "Auto (Fit Box / Browser)"
+}
+
+func clampOverlayDimensions(w, h int) (int, int) {
+	if w <= 0 {
+		w = int(cloudWidth)
+	}
+	if h <= 0 {
+		h = int(cloudHeight)
+	}
+	return max(minOverlayWidth, min(maxOverlayWidth, w)), max(minOverlayHeight, min(maxOverlayHeight, h))
+}
+
+func (p *wordCloudPlugin) exportDimensionsLocked() (float64, float64) {
+	if normalizeOverlaySizeMode(p.opts.OverlaySizeMode) == overlaySizeModeCustom {
+		w, h := clampOverlayDimensions(p.opts.OverlayWidth, p.opts.OverlayHeight)
+		return float64(w), float64(h)
+	}
+	return cloudWidth, cloudHeight
+}
+
+func (p *wordCloudPlugin) OnOverlayStyleChanged(req *pluginv1.OnOverlayStyleChangedRequest) error {
+	if req == nil || req.GetValues() == nil || len(req.GetValues().GetValues()) == 0 {
+		return nil
+	}
+	vals := req.GetValues()
+	raw := vals.GetValues()
+
+	p.mu.Lock()
+	if _, ok := raw["overlay_size_mode"]; ok {
+		p.opts.OverlaySizeMode = normalizeOverlaySizeMode(pluginsdk.GetSettingString(vals, "overlay_size_mode", p.opts.OverlaySizeMode))
+	}
+	if _, ok := raw["overlay_width"]; ok {
+		w := int(math.Round(pluginsdk.GetSettingNumber(vals, "overlay_width", float64(p.opts.OverlayWidth))))
+		p.opts.OverlayWidth, _ = clampOverlayDimensions(w, p.opts.OverlayHeight)
+	}
+	if _, ok := raw["overlay_height"]; ok {
+		h := int(math.Round(pluginsdk.GetSettingNumber(vals, "overlay_height", float64(p.opts.OverlayHeight))))
+		_, p.opts.OverlayHeight = clampOverlayDimensions(p.opts.OverlayWidth, h)
+	}
+	if _, ok := raw["fade_overlay"]; ok {
+		p.opts.FadeOverlay = pluginsdk.GetSettingBool(vals, "fade_overlay", p.opts.FadeOverlay)
+	}
+	if _, ok := raw["fade_seconds"]; ok {
+		p.opts.FadeSeconds = max(15, min(3600, int(math.Round(pluginsdk.GetSettingNumber(vals, "fade_seconds", float64(p.opts.FadeSeconds))))))
+	}
+	if _, ok := raw["rotate_words"]; ok {
+		p.opts.RotateWords = pluginsdk.GetSettingBool(vals, "rotate_words", p.opts.RotateWords)
+	}
+	if _, ok := raw["max_words"]; ok {
+		p.opts.MaxWords = max(10, min(250, int(math.Round(pluginsdk.GetSettingNumber(vals, "max_words", float64(p.opts.MaxWords))))))
+	}
+	p.mu.Unlock()
+
+	p.saveOptions()
+
+	p.mu.Lock()
+	host := p.host
+	var batch *pluginv1.UIPatchBatch
+	if len(p.words) > 0 {
+		p.refreshLivePreviewLocked(time.Now())
+		if host != nil {
+			base := p.rev
+			p.rev++
+			next := p.rev
+			batch = ui.PatchBatch("main", base, next,
+				ui.SetText("stats_lbl", p.statsText()),
+				ui.ReplaceNode("live_preview", p.buildLivePreviewNode()),
+				ui.SetOptions("quick_ignore_sel", p.quickIgnoreSelectOptions()),
+				ui.SetValue("quick_ignore_sel", p.selectedIgnoreWord),
+			)
+		}
+	}
+	p.mu.Unlock()
+
+	if host != nil && batch != nil {
+		_ = host.SendUIPatch(batch)
+	}
+	return nil
+}
+
 func (p *wordCloudPlugin) applySettings(settings *pluginv1.SettingsMap) {
 	if settings == nil {
 		return
@@ -498,6 +703,10 @@ func (p *wordCloudPlugin) applySettings(settings *pluginv1.SettingsMap) {
 	p.opts.BoostUniqueSession = pluginsdk.GetSettingBool(settings, "boost_unique_session", p.opts.BoostUniqueSession)
 	p.opts.MinWordLength = max(2, min(8, int(pluginsdk.GetSettingNumber(settings, "min_word_length", float64(p.opts.MinWordLength)))))
 	p.opts.MinWordCount = max(1, min(10, int(pluginsdk.GetSettingNumber(settings, "min_word_count", float64(p.opts.MinWordCount)))))
+	p.opts.OverlaySizeMode = normalizeOverlaySizeMode(pluginsdk.GetSettingString(settings, "overlay_size_mode", p.opts.OverlaySizeMode))
+	w := int(math.Round(pluginsdk.GetSettingNumber(settings, "overlay_width", float64(p.opts.OverlayWidth))))
+	h := int(math.Round(pluginsdk.GetSettingNumber(settings, "overlay_height", float64(p.opts.OverlayHeight))))
+	p.opts.OverlayWidth, p.opts.OverlayHeight = clampOverlayDimensions(w, h)
 	p.opts.FadeOverlay = pluginsdk.GetSettingBool(settings, "fade_overlay", p.opts.FadeOverlay)
 	p.opts.FadeSeconds = max(15, int(pluginsdk.GetSettingNumber(settings, "fade_seconds", float64(p.opts.FadeSeconds))))
 	p.opts.RotateWords = pluginsdk.GetSettingBool(settings, "rotate_words", p.opts.RotateWords)
@@ -985,6 +1194,22 @@ func (p *wordCloudPlugin) OnUIEvent(ev *pluginv1.UIEvent) (*pluginv1.UIPatchBatc
 			ui.Toast(bSum, pluginv1.SemanticTone_TONE_ACCENT),
 		)
 		p.mu.Unlock()
+	case "opt_overlay_size_mode":
+		p.mu.Lock()
+		p.opts.OverlaySizeMode = normalizeOverlaySizeMode(ev.GetStringValue())
+		p.mu.Unlock()
+	case "opt_overlay_width":
+		if n, err := strconv.Atoi(strings.TrimSpace(ev.GetStringValue())); err == nil {
+			p.mu.Lock()
+			p.opts.OverlayWidth, _ = clampOverlayDimensions(n, p.opts.OverlayHeight)
+			p.mu.Unlock()
+		}
+	case "opt_overlay_height":
+		if n, err := strconv.Atoi(strings.TrimSpace(ev.GetStringValue())); err == nil {
+			p.mu.Lock()
+			_, p.opts.OverlayHeight = clampOverlayDimensions(p.opts.OverlayWidth, n)
+			p.mu.Unlock()
+		}
 	case "opt_fade_overlay":
 		p.mu.Lock()
 		p.opts.FadeOverlay = ev.GetBoolValue()
@@ -1112,6 +1337,10 @@ func (p *wordCloudPlugin) saveOptions() {
 	pluginsdk.SetSettingBool(m, "boost_unique_session", opts.BoostUniqueSession)
 	pluginsdk.SetSettingNumber(m, "min_word_length", float64(opts.MinWordLength))
 	pluginsdk.SetSettingNumber(m, "min_word_count", float64(opts.MinWordCount))
+	pluginsdk.SetSettingString(m, "overlay_size_mode", normalizeOverlaySizeMode(opts.OverlaySizeMode))
+	ow, oh := clampOverlayDimensions(opts.OverlayWidth, opts.OverlayHeight)
+	pluginsdk.SetSettingNumber(m, "overlay_width", float64(ow))
+	pluginsdk.SetSettingNumber(m, "overlay_height", float64(oh))
 	pluginsdk.SetSettingBool(m, "fade_overlay", opts.FadeOverlay)
 	pluginsdk.SetSettingNumber(m, "fade_seconds", float64(opts.FadeSeconds))
 	pluginsdk.SetSettingBool(m, "rotate_words", opts.RotateWords)
@@ -1213,8 +1442,24 @@ func (p *wordCloudPlugin) buildUI() *pluginv1.UINode {
 						),
 					),
 				),
-				ui.Card("opt_display_card", "Display & Overlay", "Controls fade window on the live SVG overlay and word count limit.",
+				ui.Card("opt_display_card", "Display & Overlay", "Controls overlay dimensions, fade window, and word count limit.",
 					ui.VBox("opt_display_box",
+						ui.HBox("opt_size_mode_row",
+							ui.Text("opt_size_mode_lbl", "Overlay Size Mode:"),
+							ui.Select("opt_overlay_size_mode", []string{"Auto (Fit Box / Browser)", "Custom Dimensions"}, overlaySizeModeLabel(p.opts.OverlaySizeMode)),
+						),
+						ui.Grid("opt_dim_grid", 2,
+							ui.VBox("opt_width_box",
+								ui.Text("opt_width_lbl", "Custom Width (200–3840 px)"),
+								ui.TextInput("opt_overlay_width", ui.WithValue(strconv.Itoa(p.opts.OverlayWidth))),
+							),
+							ui.VBox("opt_height_box",
+								ui.Text("opt_height_lbl", "Custom Height (150–2160 px)"),
+								ui.TextInput("opt_overlay_height", ui.WithValue(strconv.Itoa(p.opts.OverlayHeight))),
+							),
+						),
+						ui.Text("opt_dim_help", "Auto fits the Unified Overlay widget box or the individual OBS Browser Source / browser window. Custom uses the explicit Width × Height for both the overlay and SVG/PNG exports.", ui.WithWrap(), ui.WithTone(pluginv1.SemanticTone_TONE_MUTED)),
+						ui.Separator("opt_display_sep"),
 						ui.Checkbox("opt_fade_overlay", "Fade older words over time on overlay", p.opts.FadeOverlay),
 						ui.Checkbox("opt_rotate_words", "Rotate some words 90°", p.opts.RotateWords),
 						ui.Grid("opt_num_grid", 2,
@@ -1364,10 +1609,13 @@ func (p *wordCloudPlugin) generateSearchCloudOps() []*pluginv1.UIPatchOp {
 
 	ignoredNames := buildIgnoredNameSet(seenNames, opts, tcCfg)
 	scored := scoreWordsWithNames(counts, opts, baseline, sessID > 0, ignoredNames)
-	placed := computeScoredWordCloudLayout(scored, nil, time.Time{}, 0, false, opts.MaxWords, opts.RotateWords, cloudWidth, cloudHeight)
+	p.mu.Lock()
+	exportW, exportH := p.exportDimensionsLocked()
+	p.mu.Unlock()
+	placed := computeScoredWordCloudLayout(scored, nil, time.Time{}, 0, false, opts.MaxWords, opts.RotateWords, exportW, exportH)
 	header := fmt.Sprintf("Chat Word Cloud (%d messages · %d unique words)", msgCount, len(scored))
-	svgBytes := renderWordCloudSVG(placed, header, cloudWidth, cloudHeight)
-	pngBytes := renderWordCloudPNG(placed, header, int(cloudWidth), int(cloudHeight))
+	svgBytes := renderWordCloudSVG(placed, header, exportW, exportH)
+	pngBytes := renderWordCloudPNG(placed, header, int(exportW), int(exportH))
 	summary := fmt.Sprintf("Matched %d log entries · %d filtered messages · %d unique words", totalMatched, msgCount, len(scored))
 
 	p.mu.Lock()
@@ -1501,9 +1749,10 @@ func (p *wordCloudPlugin) buildLiveWordCloudArtifactsLocked(now time.Time) ([]by
 		p.selectedIgnoreWord = topWords[0]
 	}
 
-	placed := computeScoredWordCloudLayout(scored, lastSeen, now, p.opts.FadeSeconds, false, p.opts.MaxWords, p.opts.RotateWords, cloudWidth, cloudHeight)
+	exportW, exportH := p.exportDimensionsLocked()
+	placed := computeScoredWordCloudLayout(scored, lastSeen, now, p.opts.FadeSeconds, false, p.opts.MaxWords, p.opts.RotateWords, exportW, exportH)
 	header := fmt.Sprintf("Live Session Word Cloud (%d messages · %d unique words)", p.totalMessages, len(scored))
-	return renderWordCloudSVG(placed, header, cloudWidth, cloudHeight), renderWordCloudPNG(placed, header, int(cloudWidth), int(cloudHeight))
+	return renderWordCloudSVG(placed, header, exportW, exportH), renderWordCloudPNG(placed, header, int(exportW), int(exportH))
 }
 
 func (p *wordCloudPlugin) saveSnapshot() {
@@ -1538,6 +1787,11 @@ func (p *wordCloudPlugin) saveSnapshot() {
 }
 
 func (p *wordCloudPlugin) buildOverlayPayloadLocked(now time.Time, applyFade bool) overlayPayload {
+	w, h := p.exportDimensionsLocked()
+	return p.buildOverlayPayloadWithDimsLocked(now, applyFade, w, h)
+}
+
+func (p *wordCloudPlugin) buildOverlayPayloadWithDimsLocked(now time.Time, applyFade bool, width, height float64) overlayPayload {
 	counts := make(map[string]int, len(p.words))
 	lastSeen := make(map[string]time.Time, len(p.words))
 	for w, e := range p.words {
@@ -1550,24 +1804,64 @@ func (p *wordCloudPlugin) buildOverlayPayloadLocked(now time.Time, applyFade boo
 	}
 	ignoredNames := buildIgnoredNameSet(p.seenNames, p.opts, p.tcConfig)
 	scored := scoreWordsWithNames(counts, p.opts, p.baseline, true, ignoredNames)
-	placed := computeScoredWordCloudLayout(scored, lastSeen, now, p.opts.FadeSeconds, applyFade, p.opts.MaxWords, p.opts.RotateWords, cloudWidth, cloudHeight)
+	placed := layoutScoredWords(scored, lastSeen, now, p.opts.FadeSeconds, applyFade, p.opts.MaxWords, p.opts.RotateWords, width, height, 16.0)
 	return overlayPayload{
-		Width:         cloudWidth,
-		Height:        cloudHeight,
+		Width:         width,
+		Height:        height,
+		SizeMode:      normalizeOverlaySizeMode(p.opts.OverlaySizeMode),
 		TotalMessages: p.totalMessages,
 		UniqueWords:   len(scored),
 		Words:         placed,
 	}
 }
 
+func parseOverlayDataAssetDims(assetPath string) (w, h int, fixed bool, hasDims bool, ok bool) {
+	if assetPath == "data.json" {
+		return 0, 0, false, false, true
+	}
+	if !strings.HasPrefix(assetPath, "data/") || !strings.HasSuffix(assetPath, ".json") {
+		return 0, 0, false, false, false
+	}
+	spec := strings.TrimSuffix(strings.TrimPrefix(assetPath, "data/"), ".json")
+	if strings.Contains(spec, "/") {
+		return 0, 0, false, false, false
+	}
+	if after, found := strings.CutPrefix(spec, "fixed-"); found {
+		fixed = true
+		spec = after
+	}
+	parts := strings.Split(spec, "x")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return 0, 0, false, false, false
+	}
+	pw, errW := strconv.Atoi(parts[0])
+	ph, errH := strconv.Atoi(parts[1])
+	if errW != nil || errH != nil || pw <= 0 || ph <= 0 {
+		return 0, 0, false, false, false
+	}
+	cw, ch := clampOverlayDimensions(pw, ph)
+	return cw, ch, fixed, true, true
+}
+
 func (p *wordCloudPlugin) GetOverlayAsset(assetPath string) (string, []byte, bool, error) {
-	switch assetPath {
-	case "data.json":
+	if reqW, reqH, fixed, hasDims, ok := parseOverlayDataAssetDims(assetPath); ok {
 		p.mu.Lock()
-		payload := p.buildOverlayPayloadLocked(time.Now(), p.opts.FadeOverlay && p.opts.FadeSeconds > 0)
+		w, h := cloudWidth, cloudHeight
+		switch {
+		case fixed:
+			w, h = float64(reqW), float64(reqH)
+		case normalizeOverlaySizeMode(p.opts.OverlaySizeMode) == overlaySizeModeCustom:
+			cw, ch := clampOverlayDimensions(p.opts.OverlayWidth, p.opts.OverlayHeight)
+			w, h = float64(cw), float64(ch)
+		case hasDims:
+			w, h = float64(reqW), float64(reqH)
+		}
+		payload := p.buildOverlayPayloadWithDimsLocked(time.Now(), p.opts.FadeOverlay && p.opts.FadeSeconds > 0, w, h)
 		p.mu.Unlock()
 		b, err := json.Marshal(payload)
 		return "application/json; charset=utf-8", b, true, err
+	}
+	switch assetPath {
 	case "search.svg":
 		p.mu.Lock()
 		svg := p.lastSearchSVG
@@ -1725,6 +2019,10 @@ func computeWordCloudLayout(counts map[string]int, lastSeen map[string]time.Time
 }
 
 func computeScoredWordCloudLayout(scored []scoredWord, lastSeen map[string]time.Time, now time.Time, fadeSeconds int, applyFade bool, maxWords int, rotateWords bool, width, height float64) []placedWord {
+	return layoutScoredWords(scored, lastSeen, now, fadeSeconds, applyFade, maxWords, rotateWords, width, height, 40.0)
+}
+
+func layoutScoredWords(scored []scoredWord, lastSeen map[string]time.Time, now time.Time, fadeSeconds int, applyFade bool, maxWords int, rotateWords bool, width, height, topMargin float64) []placedWord {
 	if len(scored) == 0 {
 		return nil
 	}
@@ -1736,7 +2034,24 @@ func computeScoredWordCloudLayout(scored []scoredWord, lastSeen map[string]time.
 		list = list[:maxWords]
 	}
 
-	cx, cy := width/2, height/2
+	padX := min(20.0, width*0.05)
+	padBottom := min(20.0, height*0.05)
+	padTop := min(topMargin, height*0.15)
+	if topMargin >= 40.0 && height >= 260.0 {
+		padTop = 40.0
+	}
+	availW := max(40.0, width-2*padX)
+	availH := max(40.0, height-padTop-padBottom)
+	cx, cy := padX+availW/2, padTop+availH/2
+	halfW, halfH := availW/2, availH/2
+
+	refDim := math.Sqrt(width * height)
+	defaultRef := math.Sqrt(cloudWidth * cloudHeight)
+	scale := max(0.55, min(1.75, refDim/defaultRef))
+	maxFont := min(int(math.Round(68*scale)), max(18, int(min(availW, availH)*0.38)))
+	minFont := max(11, min(int(math.Round(16*scale)), maxFont-4))
+	fontRange := float64(maxFont - minFont)
+
 	palette := []string{"#38BDF8", "#F8FAFC", "#34D399", "#A78BFA", "#FBBF24", "#F472B6", "#60A5FA"}
 	var placedBoxes []svgBox
 	out := make([]placedWord, 0, len(list))
@@ -1752,15 +2067,26 @@ func computeScoredWordCloudLayout(scored []scoredWord, lastSeen map[string]time.
 		fadeWin = 180
 	}
 
-	for idx, it := range list {
-		norm := (math.Log(it.score+1) - math.Log(minScore+1)) / denom
-		fontSize := int(16 + norm*52)
-		tw := float64(len(it.word)) * float64(fontSize) * 0.58
-		if face := getFontFace(fontSize); face != nil {
-			adv := font.MeasureString(face, it.word)
+	measureWord := func(word string, size int) (float64, float64) {
+		tw := float64(len(word)) * float64(size) * 0.58
+		if face := getFontFace(size); face != nil {
+			adv := font.MeasureString(face, word)
 			tw = max(tw*0.7, float64(adv.Round()))
 		}
-		th := float64(fontSize) * 0.95
+		return tw, float64(size) * 0.95
+	}
+
+	for idx, it := range list {
+		norm := (math.Log(it.score+1) - math.Log(minScore+1)) / denom
+		fontSize := minFont + int(norm*fontRange)
+		tw, th := measureWord(it.word, fontSize)
+		if tw > availW && fontSize > 10 {
+			shrunk := max(10, int(float64(fontSize)*(availW/tw)*0.92))
+			if shrunk < fontSize {
+				fontSize = shrunk
+				tw, th = measureWord(it.word, fontSize)
+			}
+		}
 
 		opacity := 1.0
 		if applyFade && lastSeen != nil {
@@ -1778,7 +2104,7 @@ func computeScoredWordCloudLayout(scored []scoredWord, lastSeen map[string]time.
 		}
 
 		orientations := []int{0}
-		if rotateWords && shouldRotateWord(it.word, idx, tw, height-80) {
+		if rotateWords && availH >= 120 && shouldRotateWord(it.word, idx, tw, availH) {
 			orientations = []int{-90, 0}
 		}
 
@@ -1788,12 +2114,13 @@ func computeScoredWordCloudLayout(scored []scoredWord, lastSeen map[string]time.
 			if rot == -90 {
 				bw, bh = th, tw
 			}
-			angle := float64(idx) * 0.7
-			radius := 0.0
-			for range 2000 {
-				x := cx + radius*math.Cos(angle) - bw/2
-				y := cy + radius*math.Sin(angle) - bh/2
-				if x >= 20 && x+bw <= width-20 && y >= 40 && y+bh <= height-20 {
+			const maxSteps = 2400
+			for step := range maxSteps {
+				frac := float64(step) / float64(maxSteps)
+				angle := float64(idx)*0.7 + float64(step)*0.25
+				x := cx + (frac*halfW*1.15)*math.Cos(angle) - bw/2
+				y := cy + (frac*halfH*1.15)*math.Sin(angle) - bh/2
+				if x >= padX && x+bw <= width-padX && y >= padTop && y+bh <= height-padBottom {
 					if !svgOverlaps(x, y, bw, bh, placedBoxes) {
 						placedBoxes = append(placedBoxes, svgBox{x, y, bw, bh})
 						anchorX := x + tw/2
@@ -1817,8 +2144,6 @@ func computeScoredWordCloudLayout(scored []scoredWord, lastSeen map[string]time.
 						break
 					}
 				}
-				angle += 0.25
-				radius += 0.35
 			}
 			if placed {
 				break
@@ -1988,7 +2313,7 @@ const overlayHTML = `<!doctype html>
     font-family: "Segoe UI", Inter, system-ui, sans-serif;
     paint-order: stroke fill;
     stroke: rgba(15, 23, 42, 0.90);
-    stroke-width: 4px;
+    stroke-width: 0.08em;
     stroke-linejoin: round;
     filter: drop-shadow(0 2px 6px rgba(15, 23, 42, 0.90));
     transition: opacity 1.2s ease, font-size 0.5s ease;
@@ -1999,13 +2324,53 @@ const overlayHTML = `<!doctype html>
 <svg id="cloud" viewBox="0 0 960 560" preserveAspectRatio="xMidYMid meet"><g id="words"></g></svg>
 <script>
 const SVG_NS = "http://www.w3.org/2000/svg";
-const token = new URLSearchParams(window.location.search).get("token") || "";
-const dataURL = "/plugins/com.github.mrpoundsign.wordcloud/overlay/data.json" + (token ? ("?token=" + encodeURIComponent(token)) : "");
+const BASE_PATH = "/plugins/com.github.mrpoundsign.wordcloud/overlay/";
+const params = new URLSearchParams(window.location.search);
+const token = params.get("token") || "";
+function parseDimParam(a, b) {
+  const raw = params.get(a) || params.get(b) || "";
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+function clampDim(v, minV, maxV) {
+  return Math.max(minV, Math.min(maxV, v));
+}
+const fixedW = parseDimParam("w", "width");
+const fixedH = parseDimParam("h", "height");
+const hasFixedDims = fixedW > 0 && fixedH > 0;
+function buildDataURL() {
+  let asset;
+  if (hasFixedDims) {
+    const fw = clampDim(fixedW, 200, 3840);
+    const fh = clampDim(fixedH, 150, 2160);
+    asset = "data/fixed-" + fw + "x" + fh + ".json";
+  } else {
+    const rawW = Math.round(window.innerWidth || document.documentElement.clientWidth || 960);
+    const rawH = Math.round(window.innerHeight || document.documentElement.clientHeight || 560);
+    const vw = clampDim(Math.round(rawW / 8) * 8, 200, 3840);
+    const vh = clampDim(Math.round(rawH / 8) * 8, 150, 2160);
+    asset = "data/" + vw + "x" + vh + ".json";
+  }
+  return BASE_PATH + asset + (token ? ("?token=" + encodeURIComponent(token)) : "");
+}
+let resizeTimer = null;
+function scheduleRefresh() {
+  if (resizeTimer) clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(refresh, 150);
+}
+window.addEventListener("resize", scheduleRefresh);
+if (typeof ResizeObserver !== "undefined") {
+  try {
+    new ResizeObserver(scheduleRefresh).observe(document.documentElement);
+  } catch (e) {}
+}
 async function refresh() {
   try {
-    const res = await fetch(dataURL, { cache: "no-store" });
+    const res = await fetch(buildDataURL(), { cache: "no-store" });
     if (!res.ok) return;
     const data = await res.json();
+    const canvasW = data.width || 960;
+    const canvasH = data.height || 560;
     const svg = document.getElementById("cloud");
     const group = document.getElementById("words");
     const existing = new Map();
@@ -2041,16 +2406,26 @@ async function refresh() {
     if (seen.size > 0) {
       const bb = group.getBBox();
       if (bb && bb.width > 0 && bb.height > 0) {
-        const pad = 24;
-        const w = Math.max(360, bb.width + pad * 2);
-        const h = Math.max(210, bb.height + pad * 2);
+        const pad = Math.max(12, Math.min(24, Math.min(canvasW, canvasH) * 0.04));
+        const minW = canvasW * 0.375;
+        const minH = canvasH * 0.375;
+        let bw = Math.max(minW, bb.width + pad * 2);
+        let bh = Math.max(minH, bb.height + pad * 2);
+        const aspect = canvasW / canvasH;
+        if (bw / bh < aspect) {
+          bw = bh * aspect;
+        } else {
+          bh = bw / aspect;
+        }
+        bw = Math.min(canvasW, bw);
+        bh = Math.min(canvasH, bh);
         const cx = bb.x + bb.width / 2;
         const cy = bb.y + bb.height / 2;
-        svg.setAttribute("viewBox", (cx - w / 2).toFixed(1) + " " + (cy - h / 2).toFixed(1) + " " + w.toFixed(1) + " " + h.toFixed(1));
+        svg.setAttribute("viewBox", (cx - bw / 2).toFixed(1) + " " + (cy - bh / 2).toFixed(1) + " " + bw.toFixed(1) + " " + bh.toFixed(1));
         return;
       }
     }
-    svg.setAttribute("viewBox", "0 0 " + (data.width || 960) + " " + (data.height || 560));
+    svg.setAttribute("viewBox", "0 0 " + canvasW + " " + canvasH);
   } catch (e) {}
 }
 refresh();
